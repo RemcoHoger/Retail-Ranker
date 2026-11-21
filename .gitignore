@@ -223,4 +223,4 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Customs
-src/legacy/*
+src/legacy/
