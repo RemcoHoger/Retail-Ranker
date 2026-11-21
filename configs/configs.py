@@ -1,0 +1,24 @@
+from dataclasses import dataclass, field
+
+
+@dataclass(init=False, frozen=True)
+class PathsConfig:
+    raw_data_path: str = "data/raw/data.xlsx"
+    processed_data_path: str = "data/processed"
+
+@dataclass(frozen=True)
+class _RunConfig:
+    """
+    This class should not be used directly without instantiation. Always use the run_config in this module.
+    """
+    pass
+
+
+@dataclass(
+    init=False,
+)
+class ModelConfig:
+    pass
+
+
+run_config = _RunConfig()
