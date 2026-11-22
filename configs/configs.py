@@ -12,7 +12,7 @@ class _RunConfig:
     """
     This class should not be used directly without instantiation. Always use the run_config in this module.
     """
-    pass
+    default_random_seed: int = 42
 
 
 @dataclass(
