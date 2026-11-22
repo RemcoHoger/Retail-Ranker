@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 class PathsConfig:
     raw_data_path: str = "data/raw/data.xlsx"
     processed_data_path: str = "data/processed"
+    processed_parquet_path: str = "data/processed/data.parquet"
 
 @dataclass(frozen=True)
 class _RunConfig:

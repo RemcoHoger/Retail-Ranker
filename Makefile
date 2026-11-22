@@ -6,7 +6,3 @@ test:
 format:
 	ruff format . --line-length 120
 
-.PHONY: build
-build:
-	docker build . -t nova -f infra/build/Dockerfile
-
