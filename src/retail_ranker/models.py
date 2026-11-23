@@ -8,9 +8,10 @@ The components:
  * ``PopularityRanker``: wraps the per-country/global popularity table from
    ``retail_ranker.features`` for offline benchmarking and cold-start fallback.
  * ``DCNConfig``, ``CrossLayer``, and ``DCNRanker``: lightweight PyTorch DCN
-   combining trainable item/country/month embeddings, masked mean pooling over
-   customer purchase histories, parallel Cross and Deep (MLP) branches, and a
-   binary classification logit head.
+   combining trainable item/country/month embeddings, configurable purchase
+   history pooling (scaled dot-product target attention by default, or masked
+   mean pooling), parallel Cross and Deep (MLP) branches, and a binary
+   classification logit head.
  * ``save_model_artifact`` and ``load_model_artifact``: persist and reload
    ``dcn_model.pt`` (architecture config + weights) safely with
    ``weights_only=True`` on CPU.
@@ -26,13 +27,15 @@ Design choices:
  * Intentionally free of MLflow and scikit-learn imports so online serving
    services can import ``retail_ranker.models`` without offline tracking or
    evaluation dependencies.
- * Masked mean pooling ignores PAD_UNK_IDX (0) tokens when averaging historical
-   item embeddings and clamps empty-mask denominators to 1.0, yielding an exact
-   zero vector (without NaNs) for cold-start customers.
+ * History aggregation is configurable via ``DCNConfig.history_aggregation``:
+   ``"target_attention"`` (default, DIN-style candidate-conditioned scaled
+   dot-product attention) or ``"mean"`` (masked mean pooling). Both ignore
+   PAD_UNK_IDX (0) tokens and yield an exact zero vector (without NaNs) for
+   cold-start customers.
  * Parallel Cross and Deep branches operate on the concatenated
-   [candidate_item, mean_pooled_history, country, month] input vector so
-   explicit bounded-degree feature interactions are learned alongside
-   non-linear MLP representations.
+   [candidate_item, pooled_history, country, month] input vector so explicit
+   bounded-degree feature interactions are learned alongside non-linear MLP
+   representations.
  * ``save_model_artifact`` stores both state_dict and serialized DCNConfig in a
    single checkpoint so online serving reconstructs the exact model dimensions
    without hardcoding hyperparameters.
@@ -63,6 +66,10 @@ DEFAULT_MONTH_EMB_DIM = 4
 DEFAULT_NUM_CROSS_LAYERS = 2
 DEFAULT_MLP_HIDDEN_DIMS = (64, 32)
 DEFAULT_DROPOUT = 0.2
+HISTORY_AGGREGATION_TARGET_ATTENTION = "target_attention"
+HISTORY_AGGREGATION_MEAN = "mean"
+VALID_HISTORY_AGGREGATIONS = frozenset({HISTORY_AGGREGATION_TARGET_ATTENTION, HISTORY_AGGREGATION_MEAN})
+DEFAULT_HISTORY_AGGREGATION = HISTORY_AGGREGATION_TARGET_ATTENTION
 
 MODEL_ARTIFACT_FILENAME = "dcn_model.pt"
 UNSPECIFIED_COUNTRY = "Unspecified"
@@ -83,6 +90,9 @@ class DCNConfig:
         num_cross_layers: Number of stacked CrossLayer blocks.
         mlp_hidden_dims: Tuple of hidden layer widths for the Deep MLP branch.
         dropout: Dropout probability applied after each MLP hidden activation.
+        history_aggregation: History pooling method: "target_attention"
+            (default, scaled dot-product candidate attention) or "mean"
+            (masked mean pooling).
     """
 
     num_items: int
@@ -93,6 +103,7 @@ class DCNConfig:
     num_cross_layers: int = DEFAULT_NUM_CROSS_LAYERS
     mlp_hidden_dims: tuple[int, ...] = DEFAULT_MLP_HIDDEN_DIMS
     dropout: float = DEFAULT_DROPOUT
+    history_aggregation: str = DEFAULT_HISTORY_AGGREGATION
 
 
 DCN_CONFIG_FIELD_NAMES = frozenset(field.name for field in fields(DCNConfig))
@@ -129,6 +140,14 @@ def validate_dcn_config(config: DCNConfig) -> None:
     validate_real_number(config.dropout, "dropout")
     if not (0.0 <= config.dropout < 1.0):
         raise ValueError(f"dropout must be in [0.0, 1.0), got {config.dropout}")
+
+    if not isinstance(config.history_aggregation, str):
+        raise TypeError(f"history_aggregation must be a str, got {type(config.history_aggregation)}")
+    if config.history_aggregation not in VALID_HISTORY_AGGREGATIONS:
+        raise ValueError(
+            f"history_aggregation must be one of {sorted(VALID_HISTORY_AGGREGATIONS)}, "
+            f"got {config.history_aggregation!r}"
+        )
 
 
 def validate_tensor_index_bounds(
@@ -409,7 +428,23 @@ class DCNRanker(nn.Module):
 
         self.output_head = nn.Linear(input_dim + prev_dim, 1)
 
-    def _attend_history(
+    def _pool_history_mean(self, history_item_indices: torch.Tensor) -> torch.Tensor:
+        """Compute masked mean pooling over purchase history item embeddings.
+
+        Args:
+            history_item_indices: Long tensor of shape (batch, seq_len).
+
+        Returns:
+            Float tensor of mean-pooled history embeddings with shape
+            (batch, item_emb_dim).
+        """
+        history_emb = self.item_embedding(history_item_indices)
+        valid_mask = (history_item_indices != PAD_UNK_IDX).unsqueeze(-1).to(history_emb.dtype)
+        # Clamping empty-mask denominators to 1.0 yields an exact zero vector for cold-start customers.
+        valid_counts = valid_mask.sum(dim=1).clamp(min=1.0)
+        return (history_emb * valid_mask).sum(dim=1) / valid_counts
+
+    def _pool_history_target_attention(
         self,
         query_emb: torch.Tensor,
         history_item_indices: torch.Tensor,
@@ -479,11 +514,14 @@ class DCNRanker(nn.Module):
         """
         batch_size, pool_size = candidate_pools.shape
         candidate_emb = self.item_embedding(candidate_pools)
-        attended_history = self._attend_history(candidate_emb, history_item_indices)
+        if self.config.history_aggregation == HISTORY_AGGREGATION_MEAN:
+            pooled_history = self._pool_history_mean(history_item_indices).unsqueeze(1).expand(-1, pool_size, -1)
+        else:
+            pooled_history = self._pool_history_target_attention(candidate_emb, history_item_indices)
         country_emb = self.country_embedding(country_idx).unsqueeze(1).expand(-1, pool_size, -1)
         month_emb = self.month_embedding(month).unsqueeze(1).expand(-1, pool_size, -1)
 
-        x0 = torch.cat([candidate_emb, attended_history, country_emb, month_emb], dim=-1)
+        x0 = torch.cat([candidate_emb, pooled_history, country_emb, month_emb], dim=-1)
         return self._score_from_input_vector(x0.reshape(batch_size * pool_size, -1)).reshape(batch_size, pool_size)
 
     def forward(
@@ -508,10 +546,15 @@ class DCNRanker(nn.Module):
             Float tensor of raw logits with shape (batch,).
         """
         candidate_emb = self.item_embedding(candidate_item_idx)
-        attended_history = self._attend_history(candidate_emb.unsqueeze(1), history_item_indices).squeeze(1)
+        if self.config.history_aggregation == HISTORY_AGGREGATION_MEAN:
+            pooled_history = self._pool_history_mean(history_item_indices)
+        else:
+            pooled_history = self._pool_history_target_attention(
+                candidate_emb.unsqueeze(1), history_item_indices
+            ).squeeze(1)
         country_emb = self.country_embedding(country_idx)
         month_emb = self.month_embedding(month)
-        x0 = torch.cat([candidate_emb, attended_history, country_emb, month_emb], dim=-1)
+        x0 = torch.cat([candidate_emb, pooled_history, country_emb, month_emb], dim=-1)
         return self._score_from_input_vector(x0)
 
     @torch.no_grad()

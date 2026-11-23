@@ -61,7 +61,9 @@ from retail_ranker.features import (
     main as run_feature_pipeline,
 )
 from retail_ranker.models import (
+    DEFAULT_HISTORY_AGGREGATION,
     MODEL_ARTIFACT_FILENAME,
+    VALID_HISTORY_AGGREGATIONS,
     DCNConfig,
     DCNRanker,
     PopularityRanker,
@@ -528,6 +530,7 @@ def main(
     learning_rate: float = DEFAULT_LEARNING_RATE,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
     max_history_len: int = DEFAULT_MAX_HISTORY_LEN,
+    history_aggregation: str = DEFAULT_HISTORY_AGGREGATION,
     eval_k: int = DEFAULT_EVAL_K,
     num_eval_negatives: int = DEFAULT_NUM_EVAL_NEGATIVES,
     seed: int = DEFAULT_RANDOM_SEED,
@@ -542,7 +545,7 @@ def main(
     PopularityRanker and DCNConfig, trains DCNRanker, benchmarks both models on
     the test split, persists all serving and model artifacts to artifacts_dir
     (defaulting to ``PathsConfig.models_dir`` = ``"models"``), and logs params,
-    curves, metrics, and artifacts to MLflow via ``log_experiment_to_mlflow``.
+    curves, metrics, and artifacts to MLflow.
 
     Args:
         feature_outputs: Optional output dictionary from
@@ -556,6 +559,8 @@ def main(
         learning_rate: AdamW learning rate.
         weight_decay: AdamW L2 regularization weight.
         max_history_len: History sequence padding length.
+        history_aggregation: Purchase history pooling mode passed to
+            ``DCNConfig`` ("target_attention" or "mean").
         eval_k: Rank cutoff K for HitRate@K and NDCG@K.
         num_eval_negatives: Number of negatives sampled per test positive.
         seed: Random seed for deterministic training and evaluation.
@@ -581,6 +586,12 @@ def main(
     if weight_decay < 0.0:
         raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
     validate_positive_int(max_history_len, "max_history_len")
+    if not isinstance(history_aggregation, str):
+        raise TypeError(f"history_aggregation must be a str, got {type(history_aggregation)}")
+    if history_aggregation not in VALID_HISTORY_AGGREGATIONS:
+        raise ValueError(
+            f"history_aggregation must be one of {sorted(VALID_HISTORY_AGGREGATIONS)}, got {history_aggregation!r}"
+        )
     validate_positive_int(eval_k, "eval_k")
     validate_positive_int(num_eval_negatives, "num_eval_negatives")
     validate_int(seed, "seed")
@@ -632,6 +643,7 @@ def main(
     config = DCNConfig(
         num_items=max(mappings["item_to_idx"].values(), default=0),
         num_countries=max(mappings["country_to_idx"].values(), default=0),
+        history_aggregation=history_aggregation,
     )
     training_params = {
         "epochs": epochs,
