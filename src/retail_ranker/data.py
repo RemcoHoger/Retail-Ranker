@@ -41,6 +41,7 @@ import re
 import polars as pl
 
 from configs.configs import PathsConfig
+from retail_ranker.validation import validate_dataframe
 
 INVOICE_DATE_FORMAT = "%m/%d/%Y %H:%M"
 CANCELLATION_PREFIX = "C"
@@ -74,21 +75,8 @@ COLUMN_CLEANERS: dict[str, Callable[[pl.Expr], pl.Expr]] = {
     "description": lambda col: col.str.strip_chars(),
     "stock_code": lambda col: col.cast(pl.Utf8).str.strip_chars(),
     "country": lambda col: col.str.strip_chars(),
-    "customer_id": lambda col: col.cast(pl.Int64)
+    "customer_id": lambda col: col.cast(pl.Int64),
 }
-
-
-def _validate_dataframe(df: pl.DataFrame) -> None:
-    """Ensure the input object is an eager Polars DataFrame.
-
-    Args:
-        df: Candidate DataFrame object to validate.
-
-    Raises:
-        TypeError: If df is not a polars.DataFrame.
-    """
-    if not isinstance(df, pl.DataFrame):
-        raise TypeError(f"Expected a Polars DataFrame, got {type(df).__name__}.")
 
 
 def load_data(data_path: str | Path = PathsConfig.processed_parquet_path) -> pl.DataFrame:
@@ -123,7 +111,7 @@ def normalize_column_names(df: pl.DataFrame) -> pl.DataFrame:
     Raises:
         TypeError: If df is not a polars.DataFrame.
     """
-    _validate_dataframe(df)
+    validate_dataframe(df)
     new_columns = [
         re.sub(r"\s+", "_", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", col.strip()).lower()) for col in df.columns
     ]
@@ -147,7 +135,7 @@ def clean_object_columns(df: pl.DataFrame) -> pl.DataFrame:
     Raises:
         TypeError: If df is not a polars.DataFrame.
     """
-    _validate_dataframe(df)
+    validate_dataframe(df)
     expressions: list[pl.Expr] = []
     for column, cleaner in COLUMN_CLEANERS.items():
         if column not in df.columns:
@@ -184,7 +172,7 @@ def delete_invalid_rows_and_unecessary_columns(df: pl.DataFrame) -> pl.DataFrame
     Raises:
         TypeError: If df is not a polars.DataFrame.
     """
-    _validate_dataframe(df)
+    validate_dataframe(df)
     columns_to_drop = [col for col in UNNECESSARY_COLUMNS if col in df.columns]
     if columns_to_drop:
         df = df.drop(columns_to_drop)
@@ -234,7 +222,7 @@ def filter_administrative_products(df: pl.DataFrame) -> pl.DataFrame:
     Raises:
         TypeError: If df is not a polars.DataFrame.
     """
-    _validate_dataframe(df)
+    validate_dataframe(df)
     is_admin_checks: list[pl.Expr] = []
 
     if "stock_code" in df.columns and df.schema["stock_code"] != pl.Null:
@@ -272,7 +260,7 @@ def deduplicate_rows(df: pl.DataFrame) -> pl.DataFrame:
     Raises:
         TypeError: If df is not a polars.DataFrame.
     """
-    _validate_dataframe(df)
+    validate_dataframe(df)
     return df.unique(subset=None, keep="first", maintain_order=True)
 
 

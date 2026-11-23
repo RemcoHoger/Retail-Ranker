@@ -225,3 +225,4 @@ __marimo__/
 # Customs
 src/legacy/
 data/
+mlruns/

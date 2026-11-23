@@ -48,16 +48,23 @@ import polars as pl
 
 from configs.configs import run_config
 from retail_ranker.data import main as load_cleaned_data
+from retail_ranker.validation import (
+    INT64_MAX as INT64_MAX,
+    NEGATIVE_LABEL,
+    PAD_UNK_IDX,
+    POSITIVE_LABEL,
+    validate_artifacts_dir,
+    validate_dataframe,
+    validate_id_mapping,
+    validate_int,
+    validate_positive_int,
+)
 
 DEFAULT_TRAIN_FRACTION = 0.8
 DEFAULT_MAX_HISTORY_LEN = 50
 DEFAULT_NUM_NEGATIVES = 4
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
-PAD_UNK_IDX = 0
-INT64_MAX = (1 << 63) - 1
 GLOBAL_COUNTRY_KEY = "__GLOBAL__"
-POSITIVE_LABEL = 1
-NEGATIVE_LABEL = 0
 
 POPULARITY_ARTIFACT_FILENAME = "popularity.parquet"
 MAPPINGS_ARTIFACT_FILENAME = "mappings.json"
@@ -77,26 +84,6 @@ RANKING_DATASET_SCHEMA: dict[str, pl.DataType] = {
     "candidate_item_idx": pl.Int64,
     "label": pl.Int8,
 }
-
-
-def _validate_dataframe(df: pl.DataFrame, required_columns: frozenset[str], context: str) -> None:
-    """Ensure df is an eager Polars DataFrame containing all required columns.
-
-    Args:
-        df: Candidate DataFrame object to validate.
-        required_columns: Column names required for the downstream operation.
-        context: Short operation name included in error messages.
-
-    Raises:
-        TypeError: If df is not a polars.DataFrame.
-        ValueError: If any column in required_columns is absent from df.
-    """
-    if not isinstance(df, pl.DataFrame):
-        raise TypeError(f"Expected a polars.DataFrame for {context}, got {type(df)}")
-
-    missing_columns = required_columns - set(df.columns)
-    if missing_columns:
-        raise ValueError(f"Missing required columns for {context}: {missing_columns}")
 
 
 def _validate_non_null_columns(df: pl.DataFrame, columns: tuple[str, ...], context: str) -> None:
@@ -164,89 +151,6 @@ def _validate_train_fraction(train_fraction: float) -> None:
         raise ValueError(f"train_fraction must be in (0, 1), got {train_fraction}")
 
 
-def _validate_positive_int(value: int, name: str) -> None:
-    """Ensure a configuration parameter is a strictly positive integer.
-
-    Args:
-        value: Candidate integer parameter value.
-        name: Parameter name included in error messages.
-
-    Raises:
-        TypeError: If value is a bool or not an int.
-        ValueError: If value is less than 1.
-    """
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value)}")
-    if value < 1:
-        raise ValueError(f"{name} must be >= 1, got {value}")
-
-
-def _validate_int(value: int, name: str) -> None:
-    """Ensure a parameter is an int (excluding bool).
-
-    Args:
-        value: Candidate integer parameter value.
-        name: Parameter name included in error messages.
-
-    Raises:
-        TypeError: If value is a bool or not an int.
-    """
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value)}")
-
-
-def _validate_mapping(mapping: dict[str, int], name: str) -> None:
-    """Ensure an ID lookup table maps strings to strictly positive Int64 integers.
-
-    Args:
-        mapping: Candidate mapping object.
-        name: Parameter name included in error messages.
-
-    Raises:
-        TypeError: If mapping is not a dict, any key is not a str, or any
-            value is a bool or not an int.
-        ValueError: If any mapped index is <= PAD_UNK_IDX (0) or > INT64_MAX.
-    """
-    if not isinstance(mapping, dict):
-        raise TypeError(f"Expected {name} to be a dict, got {type(mapping)}")
-
-    for key, value in mapping.items():
-        if not isinstance(key, str):
-            raise TypeError(f"Keys in {name} must be str, got {type(key)}")
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"Values in {name} must be int, got {type(value)} for key {key!r}")
-        if value <= PAD_UNK_IDX:
-            raise ValueError(f"Values in {name} must be > {PAD_UNK_IDX} (reserved for padding/unk), got {value}")
-        if value > INT64_MAX:
-            raise ValueError(f"Values in {name} must be <= {INT64_MAX} (Int64 max), got {value}")
-
-
-def _validate_artifacts_dir(artifacts_dir: str | Path) -> Path:
-    """Validate an artifact output directory path and return it as a pathlib.Path.
-
-    Args:
-        artifacts_dir: Candidate output directory path.
-
-    Returns:
-        Validated pathlib.Path object.
-
-    Raises:
-        TypeError: If artifacts_dir is neither a str nor a pathlib.Path.
-        ValueError: If artifacts_dir is empty or whitespace-only.
-        NotADirectoryError: If artifacts_dir exists and is not a directory.
-    """
-    if not isinstance(artifacts_dir, (str, Path)):
-        raise TypeError(f"artifacts_dir must be a str or Path, got {type(artifacts_dir)}")
-    if not str(artifacts_dir).strip():
-        raise ValueError("artifacts_dir cannot be empty or whitespace")
-
-    output_dir = Path(artifacts_dir)
-    if output_dir.exists() and not output_dir.is_dir():
-        raise NotADirectoryError(f"artifacts_dir exists and is not a directory: {output_dir}")
-
-    return output_dir
-
-
 def temporal_train_test_split(
     df: pl.DataFrame,
     train_fraction: float = DEFAULT_TRAIN_FRACTION,
@@ -276,7 +180,7 @@ def temporal_train_test_split(
         ValueError: If train_fraction is not in (0, 1), df is empty, required
             columns are missing, or "invoice" / "invoice_date" contain nulls.
     """
-    _validate_dataframe(df, SPLIT_REQUIRED_COLUMNS, "train/test split")
+    validate_dataframe(df, SPLIT_REQUIRED_COLUMNS, "train/test split")
     _validate_train_fraction(train_fraction)
     if df.is_empty():
         raise ValueError("Input DataFrame is empty; cannot perform train/test split")
@@ -339,7 +243,7 @@ def build_popularity_baseline(train_df: pl.DataFrame) -> pl.DataFrame:
             "stock_code" / "invoice" contain null values, or "country"
             contains the reserved GLOBAL_COUNTRY_KEY ("__GLOBAL__").
     """
-    _validate_dataframe(train_df, POPULARITY_REQUIRED_COLUMNS, "popularity baseline")
+    validate_dataframe(train_df, POPULARITY_REQUIRED_COLUMNS, "popularity baseline")
     if train_df.is_empty():
         raise ValueError("Input training DataFrame is empty; cannot compute popularity baseline")
     _validate_non_null_columns(train_df, ("stock_code", "invoice"), "popularity baseline")
@@ -393,7 +297,7 @@ def build_id_mappings(train_df: pl.DataFrame) -> dict[str, dict[str, int]]:
         TypeError: If train_df is not a polars.DataFrame.
         ValueError: If required columns are missing or train_df is empty.
     """
-    _validate_dataframe(train_df, MAPPING_REQUIRED_COLUMNS, "ID mappings")
+    validate_dataframe(train_df, MAPPING_REQUIRED_COLUMNS, "ID mappings")
     if train_df.is_empty():
         raise ValueError("Input training DataFrame is empty; cannot build ID mappings")
 
@@ -599,9 +503,9 @@ def build_customer_histories(
             rows contain null "invoice" or "invoice_date", or "customer_id"
             contains NaN/inf/fractional values or values outside Int64 range.
     """
-    _validate_dataframe(df, HISTORY_REQUIRED_COLUMNS, "customer histories")
-    _validate_mapping(item_to_idx, "item_to_idx")
-    _validate_positive_int(max_history_len, "max_history_len")
+    validate_dataframe(df, HISTORY_REQUIRED_COLUMNS, "customer histories")
+    validate_id_mapping(item_to_idx, "item_to_idx")
+    validate_positive_int(max_history_len, "max_history_len")
     _validate_temporal_column(df, "invoice_date", "customer histories")
 
     filtered_df = df.filter(pl.col("customer_id").is_not_null())
@@ -866,11 +770,11 @@ def generate_ranking_dataset(
             indices, integer values overflow Int64, or the item catalog is too
             small to sample num_negatives non-basket items.
     """
-    _validate_dataframe(invoice_histories_df, RANKING_REQUIRED_COLUMNS, "ranking dataset")
-    _validate_mapping(item_to_idx, "item_to_idx")
-    _validate_mapping(country_to_idx, "country_to_idx")
-    _validate_positive_int(num_negatives, "num_negatives")
-    _validate_int(seed, "seed")
+    validate_dataframe(invoice_histories_df, RANKING_REQUIRED_COLUMNS, "ranking dataset")
+    validate_id_mapping(item_to_idx, "item_to_idx")
+    validate_id_mapping(country_to_idx, "country_to_idx")
+    validate_positive_int(num_negatives, "num_negatives")
+    validate_int(seed, "seed")
     _validate_temporal_column(invoice_histories_df, "invoice_date", "ranking dataset")
     _validate_int_list_columns(invoice_histories_df, ("basket_items", "history_item_indices"), "ranking dataset")
     if not invoice_histories_df.schema["customer_id"].is_integer():
@@ -923,7 +827,7 @@ def _save_serving_artifacts(
         ValueError: If artifacts_dir is empty or whitespace-only.
         NotADirectoryError: If artifacts_dir exists and is not a directory.
     """
-    output_dir = _validate_artifacts_dir(artifacts_dir)
+    output_dir = validate_artifacts_dir(artifacts_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     popularity_df.write_parquet(output_dir / POPULARITY_ARTIFACT_FILENAME)
     (output_dir / MAPPINGS_ARTIFACT_FILENAME).write_text(
@@ -981,10 +885,10 @@ def main(
         NotADirectoryError: If artifacts_dir points to an existing non-directory.
     """
     _validate_train_fraction(train_fraction)
-    _validate_positive_int(max_history_len, "max_history_len")
-    _validate_positive_int(num_negatives, "num_negatives")
-    _validate_int(seed, "seed")
-    validated_artifacts_dir = _validate_artifacts_dir(artifacts_dir) if artifacts_dir is not None else None
+    validate_positive_int(max_history_len, "max_history_len")
+    validate_positive_int(num_negatives, "num_negatives")
+    validate_int(seed, "seed")
+    validated_artifacts_dir = validate_artifacts_dir(artifacts_dir) if artifacts_dir is not None else None
 
     cleaned_df = load_cleaned_data() if df is None else df
     train_df, _ = temporal_train_test_split(cleaned_df, train_fraction=train_fraction)
