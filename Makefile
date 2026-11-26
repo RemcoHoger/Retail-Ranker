@@ -1,6 +1,6 @@
 .PHONY: test
 test:
-	coverage run -m pytest -v -p no:warnings . && coverage report --rcfile=.coveragerc
+	coverage run -m pytest -v -p no:warnings . && coverage report
 
 .PHONY: format
 format:
