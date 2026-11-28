@@ -29,6 +29,13 @@ Design choices:
  * ``build_dataloader`` uses ``BatchSampler`` with ``batch_size=None`` so
    ``TensorDataset`` slices whole mini-batches in one vectorized op instead of
    collating millions of individual Python tuples.
+ * Training applies independent contextual feature dropout (``context_dropout``)
+   to ``country_idx`` and ``month`` by masking entries to ``PAD_UNK_IDX`` (0)
+   so the ranker trains on missing/unseen context vectors and serves missing
+   ``country`` or ``month`` inputs in-distribution. Offline ``country`` is
+   already optional in ``retail_ranker.data.REQUIRED_COLUMNS``, while
+   ``invoice_date`` remains required offline for chronological splitting and
+   leakage-free history construction.
 """
 
 from collections.abc import Callable, Sequence
@@ -74,6 +81,7 @@ from retail_ranker.models import (
     validate_tensor_index_bounds,
 )
 from retail_ranker.validation import (
+    PAD_UNK_IDX,
     validate_artifacts_dir,
     validate_int,
     validate_mappings_dict,
@@ -86,6 +94,7 @@ DEFAULT_EPOCHS = 5
 DEFAULT_BATCH_SIZE = 1024
 DEFAULT_LEARNING_RATE = 1e-3
 DEFAULT_WEIGHT_DECAY = 1e-4
+DEFAULT_CONTEXT_DROPOUT = 0.1
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
 DEFAULT_ARTIFACTS_DIR = PathsConfig.models_dir
 
@@ -165,6 +174,53 @@ def build_dataloader(
     return DataLoader(dataset, sampler=batch_sampler, batch_size=None)
 
 
+def _validate_context_dropout(context_dropout: float) -> None:
+    """Ensure context_dropout is a finite real number in [0.0, 1.0).
+
+    Args:
+        context_dropout: Probability of masking each contextual feature
+            (``country_idx`` or ``month``) to ``PAD_UNK_IDX`` during training.
+
+    Raises:
+        TypeError: If context_dropout is a bool or not an int/float.
+        ValueError: If context_dropout is NaN/infinite or outside [0.0, 1.0).
+    """
+    validate_real_number(context_dropout, "context_dropout")
+    if not (0.0 <= context_dropout < 1.0):
+        raise ValueError(f"context_dropout must be in [0.0, 1.0), got {context_dropout}")
+
+
+def _apply_context_dropout(
+    country_idx: torch.Tensor,
+    month: torch.Tensor,
+    context_dropout: float,
+    generator: torch.Generator,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independently mask ``country_idx`` and ``month`` tokens to ``PAD_UNK_IDX``.
+
+    Returns new masked tensors without mutating the source batch slices so
+    shared ``TensorDataset`` storage remains intact across epochs.
+
+    Args:
+        country_idx: Long tensor of shape (batch,).
+        month: Long tensor of shape (batch,).
+        context_dropout: Independent drop probability in [0.0, 1.0).
+        generator: Seeded PyTorch RNG generator for reproducible masking.
+
+    Returns:
+        Tuple of (masked_country_idx, masked_month) tensors.
+    """
+    if context_dropout == 0.0:
+        return country_idx, month
+
+    country_mask = torch.rand(country_idx.shape, generator=generator, device=country_idx.device) < context_dropout
+    month_mask = torch.rand(month.shape, generator=generator, device=month.device) < context_dropout
+    return (
+        country_idx.masked_fill(country_mask, PAD_UNK_IDX),
+        month.masked_fill(month_mask, PAD_UNK_IDX),
+    )
+
+
 def train_dcn_model(
     train_ranking_df: pl.DataFrame,
     config: DCNConfig,
@@ -172,6 +228,7 @@ def train_dcn_model(
     batch_size: int = DEFAULT_BATCH_SIZE,
     learning_rate: float = DEFAULT_LEARNING_RATE,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
+    context_dropout: float = DEFAULT_CONTEXT_DROPOUT,
     max_history_len: int = DEFAULT_MAX_HISTORY_LEN,
     seed: int = DEFAULT_RANDOM_SEED,
     on_epoch_end: Callable[[int, float], None] | None = None,
@@ -180,7 +237,9 @@ def train_dcn_model(
 
     Seeds PyTorch deterministically, optimizes DCNRanker with
     nn.BCEWithLogitsLoss and torch.optim.AdamW (L2 regularization via
-    weight_decay), and records the mean training BCE loss per epoch.
+    weight_decay), applies independent training-time context dropout to
+    ``country_idx`` and ``month``, and records the mean training BCE loss per
+    epoch.
 
     Args:
         train_ranking_df: Training ranking DataFrame from retail_ranker.features.
@@ -189,8 +248,12 @@ def train_dcn_model(
         batch_size: Mini-batch size for training.
         learning_rate: AdamW learning rate.
         weight_decay: AdamW L2 regularization coefficient.
+        context_dropout: Independent probability in [0.0, 1.0) of replacing
+            ``country_idx`` or ``month`` entries with ``PAD_UNK_IDX`` (0) in
+            each training mini-batch.
         max_history_len: Fixed sequence length for history padding.
-        seed: Random seed for weight initialization and batch shuffling.
+        seed: Random seed for weight initialization, batch shuffling, and
+            context dropout masking.
         on_epoch_end: Optional callback invoked as ``on_epoch_end(epoch, loss)``
             after each 1-indexed epoch (e.g., for live MLflow metric logging).
 
@@ -212,6 +275,7 @@ def train_dcn_model(
     validate_real_number(weight_decay, "weight_decay")
     if weight_decay < 0.0:
         raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
+    _validate_context_dropout(context_dropout)
     validate_int(seed, "seed")
     if on_epoch_end is not None and not callable(on_epoch_end):
         raise TypeError(f"on_epoch_end must be callable or None, got {type(on_epoch_end)}")
@@ -227,16 +291,18 @@ def train_dcn_model(
     validate_tensor_index_bounds(candidate_tensor, history_tensor, country_tensor, config, "DCN training")
 
     torch.manual_seed(seed)
+    dropout_generator = torch.Generator().manual_seed(seed)
     model = DCNRanker(config)
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     logger.info(
-        "Starting DCN training: %d rows, %d epochs, batch_size=%d, lr=%g",
+        "Starting DCN training: %d rows, %d epochs, batch_size=%d, lr=%g, context_dropout=%g",
         len(train_ranking_df),
         epochs,
         batch_size,
         learning_rate,
+        context_dropout,
     )
     train_losses: list[float] = []
     for epoch in range(1, epochs + 1):
@@ -247,7 +313,13 @@ def train_dcn_model(
 
         for candidate_idx, history_idx, country_idx, month, labels in train_loader:
             optimizer.zero_grad(set_to_none=True)
-            logits = model(candidate_idx, history_idx, country_idx, month)
+            batch_country_idx, batch_month = _apply_context_dropout(
+                country_idx,
+                month,
+                context_dropout,
+                dropout_generator,
+            )
+            logits = model(candidate_idx, history_idx, batch_country_idx, batch_month)
             loss = criterion(logits, labels)
             loss.backward()
             optimizer.step()
@@ -529,6 +601,7 @@ def main(
     batch_size: int = DEFAULT_BATCH_SIZE,
     learning_rate: float = DEFAULT_LEARNING_RATE,
     weight_decay: float = DEFAULT_WEIGHT_DECAY,
+    context_dropout: float = DEFAULT_CONTEXT_DROPOUT,
     max_history_len: int = DEFAULT_MAX_HISTORY_LEN,
     history_aggregation: str = DEFAULT_HISTORY_AGGREGATION,
     eval_k: int = DEFAULT_EVAL_K,
@@ -558,6 +631,9 @@ def main(
         batch_size: Mini-batch size.
         learning_rate: AdamW learning rate.
         weight_decay: AdamW L2 regularization weight.
+        context_dropout: Independent probability in [0.0, 1.0) of replacing
+            ``country_idx`` or ``month`` entries with ``PAD_UNK_IDX`` (0) in
+            each training mini-batch.
         max_history_len: History sequence padding length.
         history_aggregation: Purchase history pooling mode passed to
             ``DCNConfig`` ("target_attention" or "mean").
@@ -585,6 +661,7 @@ def main(
     validate_real_number(weight_decay, "weight_decay")
     if weight_decay < 0.0:
         raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}")
+    _validate_context_dropout(context_dropout)
     validate_positive_int(max_history_len, "max_history_len")
     if not isinstance(history_aggregation, str):
         raise TypeError(f"history_aggregation must be a str, got {type(history_aggregation)}")
@@ -650,6 +727,7 @@ def main(
         "batch_size": batch_size,
         "learning_rate": learning_rate,
         "weight_decay": weight_decay,
+        "context_dropout": context_dropout,
         "max_history_len": max_history_len,
         "eval_k": eval_k,
         "num_eval_negatives": num_eval_negatives,
@@ -725,6 +803,7 @@ def main(
                     batch_size=batch_size,
                     learning_rate=learning_rate,
                     weight_decay=weight_decay,
+                    context_dropout=context_dropout,
                     max_history_len=max_history_len,
                     seed=seed,
                     on_epoch_end=lambda epoch, loss: mlflow.log_metric("train_loss", loss, step=epoch),
@@ -758,6 +837,7 @@ def main(
             batch_size=batch_size,
             learning_rate=learning_rate,
             weight_decay=weight_decay,
+            context_dropout=context_dropout,
             max_history_len=max_history_len,
             seed=seed,
         )

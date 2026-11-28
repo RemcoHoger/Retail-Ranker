@@ -56,6 +56,7 @@ from retail_ranker.models import (
 from retail_ranker.training import (
     DEFAULT_ARTIFACTS_DIR,
     DEFAULT_BATCH_SIZE,
+    DEFAULT_CONTEXT_DROPOUT,
     DEFAULT_EPOCHS,
     DEFAULT_LEARNING_RATE,
     DEFAULT_RANDOM_SEED,
@@ -172,17 +173,15 @@ def trained_ranker(
         "batch_size": DEFAULT_BATCH_SIZE,
         "learning_rate": DEFAULT_LEARNING_RATE,
         "weight_decay": DEFAULT_WEIGHT_DECAY,
+        "context_dropout": DEFAULT_CONTEXT_DROPOUT,
         "max_history_len": DEFAULT_MAX_HISTORY_LEN,
         "seed": DEFAULT_RANDOM_SEED,
     }
 
     model, training_history = train_dcn_model(
-        train_ranking_df=ranking_features["train_ranking"],
-        config=config,
-        **training_params
+        train_ranking_df=ranking_features["train_ranking"], config=config, **training_params
     )
-    model_path = save_model_artifact(model, Path(
-        DEFAULT_ARTIFACTS_DIR) / MODEL_ARTIFACT_FILENAME)
+    model_path = save_model_artifact(model, Path(DEFAULT_ARTIFACTS_DIR) / MODEL_ARTIFACT_FILENAME)
     train_losses = training_history["train_loss"]
 
     context.add_output_metadata(
@@ -240,16 +239,14 @@ def evaluation_metrics(
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = (artifacts_dir / METRICS_ARTIFACT_FILENAME).resolve()
-    metrics_path.write_text(json.dumps(
-        metrics, indent=2, sort_keys=True), encoding="utf-8")
+    metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")
 
     eval_and_training_params = {
         **trained_ranker["training_params"],
         "eval_k": DEFAULT_EVAL_K,
         "num_eval_negatives": DEFAULT_NUM_EVAL_NEGATIVES,
     }
-    artifact_paths = _collect_existing_artifact_paths(
-        artifacts_dir, model_path, metrics_path)
+    artifact_paths = _collect_existing_artifact_paths(artifacts_dir, model_path, metrics_path)
     mlflow_run_id = log_experiment_to_mlflow(
         config=DCNConfig(**trained_ranker["config"]),
         training_params=eval_and_training_params,

@@ -37,18 +37,22 @@ from retail_ranker.models import (
     load_model_artifact,
 )
 from retail_ranker.training import (
+    DEFAULT_CONTEXT_DROPOUT,
     METRICS_ARTIFACT_FILENAME,
     PARENT_RUN_NAME,
+    _apply_context_dropout,
     _compute_parent_lift_metrics,
     _partition_artifacts_by_run,
     _persist_run_artifacts,
     _serialize_mlflow_params,
+    _validate_context_dropout,
     _validate_mlflow_inputs,
     build_dataloader,
     log_experiment_to_mlflow,
     main,
     train_dcn_model,
 )
+from retail_ranker.validation import PAD_UNK_IDX
 
 
 def _make_ranking_df(n_rows: int = 5) -> pl.DataFrame:
@@ -245,8 +249,55 @@ def test_build_dataloader_rejects_invalid_inputs():
 
 
 # ---------------------------------------------------------------------------
-# train_dcn_model (validation guards & deterministic API contract)
+# Context dropout helpers & train_dcn_model
 # ---------------------------------------------------------------------------
+
+
+def test_validate_context_dropout_accepts_valid_and_rejects_invalid():
+    for valid in (0.0, 0, 0.1, 0.99):
+        _validate_context_dropout(valid)
+
+    for bad_val in (-0.1, 1.0, 1.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(
+            ValueError, match="context_dropout must be in \\[0.0, 1.0\\)|context_dropout must be finite"
+        ):
+            _validate_context_dropout(bad_val)
+
+    for bad_type in (True, False, "0.1", None):
+        with pytest.raises(TypeError, match="context_dropout must be a real number"):
+            _validate_context_dropout(bad_type)  # type: ignore[arg-type]
+
+
+def test_apply_context_dropout_masks_independently_deterministically_without_mutating():
+    country = torch.arange(1, 501, dtype=torch.long)
+    month = (torch.arange(500, dtype=torch.long) % 12) + 1
+    country_orig = country.clone()
+    month_orig = month.clone()
+
+    # context_dropout == 0.0 returns inputs unchanged without consuming generator state.
+    unchanged_c, unchanged_m = _apply_context_dropout(country, month, 0.0, torch.Generator().manual_seed(42))
+    assert torch.equal(unchanged_c, country_orig)
+    assert torch.equal(unchanged_m, month_orig)
+
+    # Positive dropout masks country_idx and month independently to PAD_UNK_IDX without mutating sources.
+    out_c1, out_m1 = _apply_context_dropout(country, month, 0.25, torch.Generator().manual_seed(42))
+    out_c2, out_m2 = _apply_context_dropout(country, month, 0.25, torch.Generator().manual_seed(42))
+    out_c_diff, out_m_diff = _apply_context_dropout(country, month, 0.25, torch.Generator().manual_seed(99))
+
+    assert torch.equal(country, country_orig)
+    assert torch.equal(month, month_orig)
+    assert torch.equal(out_c1, out_c2)
+    assert torch.equal(out_m1, out_m2)
+    assert not torch.equal(out_c1, out_c_diff)
+    assert not torch.equal(out_m1, out_m_diff)
+
+    c_zero_mask = out_c1 == PAD_UNK_IDX
+    m_zero_mask = out_m1 == PAD_UNK_IDX
+    assert c_zero_mask.any() and (~c_zero_mask).any()
+    assert m_zero_mask.any() and (~m_zero_mask).any()
+    assert not torch.equal(c_zero_mask, m_zero_mask)
+    assert torch.equal(out_c1[~c_zero_mask], country_orig[~c_zero_mask])
+    assert torch.equal(out_m1[~m_zero_mask], month_orig[~m_zero_mask])
 
 
 def test_train_dcn_model_contract_reproducibility_and_callback():
@@ -310,6 +361,24 @@ def test_train_dcn_model_contract_reproducibility_and_callback():
     assert mean_model.training is False
     assert len(mean_history["train_loss"]) == 1 and math.isfinite(mean_history["train_loss"][0])
 
+    # Context dropout is deterministic under a fixed seed and produces distinct weights from 0.0 dropout.
+    large_df = _make_ranking_df(n_rows=40)
+    df_snapshot = large_df.clone()
+    drop_a, drop_hist_a = train_dcn_model(
+        large_df, cfg, epochs=2, batch_size=8, learning_rate=1e-2, context_dropout=0.5, max_history_len=3, seed=7
+    )
+    drop_b, drop_hist_b = train_dcn_model(
+        large_df, cfg, epochs=2, batch_size=8, learning_rate=1e-2, context_dropout=0.5, max_history_len=3, seed=7
+    )
+    no_drop, _ = train_dcn_model(
+        large_df, cfg, epochs=2, batch_size=8, learning_rate=1e-2, context_dropout=0.0, max_history_len=3, seed=7
+    )
+    assert large_df.equals(df_snapshot)
+    assert drop_hist_a["train_loss"] == pytest.approx(drop_hist_b["train_loss"])
+    for key, tensor in drop_a.state_dict().items():
+        assert torch.equal(tensor, drop_b.state_dict()[key])
+    assert any(not torch.equal(drop_a.state_dict()[k], no_drop.state_dict()[k]) for k in no_drop.state_dict())
+
 
 def test_train_dcn_model_rejects_invalid_hyperparams_and_oob_indices():
     df = _make_ranking_df(n_rows=3)
@@ -334,6 +403,12 @@ def test_train_dcn_model_rejects_invalid_hyperparams_and_oob_indices():
             train_dcn_model(df, cfg, weight_decay=bad_wd)
     with pytest.raises(TypeError, match="weight_decay must be a real number"):
         train_dcn_model(df, cfg, weight_decay=False)  # type: ignore[arg-type]
+
+    for bad_cd in (-0.1, 1.0, float("nan")):
+        with pytest.raises(ValueError):
+            train_dcn_model(df, cfg, context_dropout=bad_cd)
+    with pytest.raises(TypeError, match="context_dropout must be a real number"):
+        train_dcn_model(df, cfg, context_dropout=True)  # type: ignore[arg-type]
 
     with pytest.raises(TypeError, match="seed must be an int"):
         train_dcn_model(df, cfg, seed=3.14)  # type: ignore[arg-type]
@@ -693,6 +768,7 @@ def test_main_without_mlflow_and_without_artifacts_dir():
     assert result["artifact_paths"] == []
     assert result["mlflow_run_id"] is None
     assert mock_train.call_args.kwargs["config"].history_aggregation == HISTORY_AGGREGATION_MEAN
+    assert mock_train.call_args.kwargs["context_dropout"] == DEFAULT_CONTEXT_DROPOUT
     mock_eval.assert_called_once()
 
 
@@ -726,7 +802,7 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
 
     with (
         mock.patch("retail_ranker.training.run_feature_pipeline", side_effect=_fake_feature_pipeline) as mock_feat,
-        mock.patch("retail_ranker.training.train_dcn_model", side_effect=_fake_train),
+        mock.patch("retail_ranker.training.train_dcn_model", side_effect=_fake_train) as mock_train,
         mock.patch("retail_ranker.training.evaluate_ranking_models", return_value=fake_metrics),
         mock.patch("retail_ranker.training.mlflow", mock_mlflow),
     ):
@@ -735,6 +811,7 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
             artifacts_dir=artifacts_dir,
             epochs=1,
             batch_size=2,
+            context_dropout=0.15,
             max_history_len=3,
             eval_k=2,
             num_eval_negatives=2,
@@ -745,6 +822,7 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
         )
 
     mock_feat.assert_called_once_with(max_history_len=3, seed=42, artifacts_dir=artifacts_dir)
+    assert mock_train.call_args.kwargs["context_dropout"] == 0.15
     assert result["mlflow_run_id"] == "run-1"
     assert {p.name for p in result["artifact_paths"]} == {
         MODEL_ARTIFACT_FILENAME,
@@ -775,6 +853,7 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
     dcn_rec = mock_mlflow._runs_by_name["dcn-ranker"]
     assert dcn_rec["tags"] == {"run_role": "model", "model_type": "DCNRanker"}
     assert dcn_rec["params"]["epochs"] == 1
+    assert dcn_rec["params"]["context_dropout"] == 0.15
     assert dcn_rec["params"]["num_items"] == 4
     assert dcn_rec["params"]["num_countries"] == 2
     assert dcn_rec["step_metrics"] == [("train_loss", 0.55, 1)]
@@ -880,6 +959,12 @@ def test_main_rejects_invalid_arguments(tmp_path: Path):
 
     with pytest.raises(ValueError, match="weight_decay must be >= 0.0"):
         main(feature_outputs=valid_outputs, artifacts_dir=None, weight_decay=-0.1, enable_mlflow=False)
+
+    for bad_cd in (-0.1, 1.0):
+        with pytest.raises(ValueError, match="context_dropout must be in"):
+            main(feature_outputs=valid_outputs, artifacts_dir=None, context_dropout=bad_cd, enable_mlflow=False)
+    with pytest.raises(TypeError, match="context_dropout must be a real number"):
+        main(feature_outputs=valid_outputs, artifacts_dir=None, context_dropout=True, enable_mlflow=False)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="max_history_len must be >= 1"):
         main(feature_outputs=valid_outputs, artifacts_dir=None, max_history_len=0, enable_mlflow=False)

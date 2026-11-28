@@ -22,7 +22,7 @@ from retail_ranker.features import (
     POPULARITY_ARTIFACT_FILENAME,
 )
 from retail_ranker.models import DCNConfig
-from retail_ranker.training import DEFAULT_ARTIFACTS_DIR
+from retail_ranker.training import DEFAULT_ARTIFACTS_DIR, DEFAULT_CONTEXT_DROPOUT
 
 
 def _make_fake_features() -> dict[str, object]:
@@ -135,10 +135,12 @@ def test_trained_ranker_asset_trains_saves_checkpoint_and_returns_summary(tmp_pa
     train_kwargs = mock_train.call_args.kwargs
     assert train_kwargs["config"].num_items == 2
     assert train_kwargs["config"].num_countries == 1
+    assert train_kwargs["context_dropout"] == DEFAULT_CONTEXT_DROPOUT
     mock_save.assert_called_once()
 
     assert result["model_path"] == str(saved_model_path)
     assert result["training_history"] == fake_history
+    assert result["training_params"]["context_dropout"] == DEFAULT_CONTEXT_DROPOUT
     assert result["config"]["num_items"] == 2
     assert result["config"]["num_countries"] == 1
 
@@ -148,7 +150,7 @@ def test_trained_ranker_asset_trains_saves_checkpoint_and_returns_summary(tmp_pa
 
 
 def test_trained_ranker_handles_empty_training_loss_history(tmp_path: Path) -> None:
-    """Verify ``trained_ranker`` safely logs ``0.0`` if ``train_loss`` list is empty."""
+    """Verify ``trained_ranker`` safely logs ``None`` if ``train_loss`` list is empty."""
     fake_features = _make_fake_features()
     saved_model_path = (tmp_path / "dcn_model.pt").resolve()
     context = build_asset_context()
@@ -160,7 +162,7 @@ def test_trained_ranker_handles_empty_training_loss_history(tmp_path: Path) -> N
         trained_ranker(context, fake_features)
 
     metadata = context.get_output_metadata("result")
-    assert metadata["final_train_loss"] == 0.0
+    assert metadata["final_train_loss"] is None
 
 
 def test_evaluation_metrics_loads_model_evaluates_persists_and_logs_mlflow(tmp_path: Path) -> None:
