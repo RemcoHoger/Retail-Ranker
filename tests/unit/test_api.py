@@ -1,0 +1,392 @@
+"""Unit tests for ``configs.configs.APIConfig`` and ``retail_ranker.api``."""
+
+import json
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+import polars as pl
+from pydantic import ValidationError
+import pytest
+import torch
+
+from configs.configs import APIConfig, PathsConfig
+from retail_ranker.api import create_app
+from retail_ranker.api.app import PREDICTED_SCORE, RANK_REQUESTS_TOTAL
+from retail_ranker.api.schemas import RankRequest
+from retail_ranker.api.serving import (
+    CustomerHistoryStore,
+    load_serving_bundle,
+    rank_candidates,
+)
+from retail_ranker.features import (
+    CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
+    GLOBAL_COUNTRY_KEY,
+    MAPPINGS_ARTIFACT_FILENAME,
+    POPULARITY_ARTIFACT_FILENAME,
+)
+from retail_ranker.models import (
+    MODEL_ARTIFACT_FILENAME,
+    DCNConfig,
+    DCNRanker,
+    save_model_artifact,
+)
+
+
+def _write_serving_bundle(bundle_dir: Path) -> Path:
+    """Persist a deterministic minimal serving bundle into ``bundle_dir``."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(42)
+    config = DCNConfig(
+        num_items=3,
+        num_countries=2,
+        item_emb_dim=4,
+        country_emb_dim=2,
+        month_emb_dim=2,
+        num_cross_layers=1,
+        mlp_hidden_dims=(4,),
+        dropout=0.0,
+    )
+    model = DCNRanker(config)
+    save_model_artifact(model, bundle_dir / MODEL_ARTIFACT_FILENAME)
+
+    mappings = {
+        "item_to_idx": {"SKU_A": 1, "SKU_B": 2, "SKU_C": 3},
+        "country_to_idx": {"United Kingdom": 1, "France": 2},
+    }
+    (bundle_dir / MAPPINGS_ARTIFACT_FILENAME).write_text(json.dumps(mappings), encoding="utf-8")
+
+    popularity_df = pl.DataFrame(
+        {
+            "country": [
+                "United Kingdom",
+                "United Kingdom",
+                "United Kingdom",
+                "France",
+                GLOBAL_COUNTRY_KEY,
+                GLOBAL_COUNTRY_KEY,
+                GLOBAL_COUNTRY_KEY,
+            ],
+            "stock_code": ["SKU_B", "SKU_A", "SKU_C", "SKU_C", "SKU_A", "SKU_B", "SKU_C"],
+            "popularity_score": [1.0, 0.5, 0.2, 1.0, 1.0, 0.6, 0.3],
+        }
+    )
+    popularity_df.write_parquet(bundle_dir / POPULARITY_ARTIFACT_FILENAME)
+
+    histories_df = pl.DataFrame(
+        {
+            "customer_id": pl.Series([100, 200], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[1, 2], [0]], dtype=pl.List(pl.Int64)),
+        }
+    )
+    histories_df.write_parquet(bundle_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+    return bundle_dir
+
+
+# ---------------------------------------------------------------------------
+# APIConfig.from_env
+# ---------------------------------------------------------------------------
+
+
+def test_api_config_from_env_defaults_overrides_and_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv("MODELS_DIR", raising=False)
+    monkeypatch.delenv("MAX_CANDIDATES", raising=False)
+    monkeypatch.delenv("TORCH_NUM_THREADS", raising=False)
+    default_cfg = APIConfig.from_env()
+    assert default_cfg == APIConfig(artifacts_dir=PathsConfig.models_dir, max_candidates=500, torch_num_threads=None)
+
+    monkeypatch.setenv("MODELS_DIR", f"  {tmp_path}  ")
+    monkeypatch.setenv("MAX_CANDIDATES", "250")
+    monkeypatch.setenv("TORCH_NUM_THREADS", "4")
+    custom_cfg = APIConfig.from_env()
+    assert custom_cfg == APIConfig(artifacts_dir=str(tmp_path), max_candidates=250, torch_num_threads=4)
+
+    monkeypatch.setenv("MODELS_DIR", "   ")
+    with pytest.raises(ValueError, match="MODELS_DIR cannot be empty"):
+        APIConfig.from_env()
+    monkeypatch.setenv("MODELS_DIR", "models")
+
+    for bad_val in ("", "abc", "0", "-3"):
+        monkeypatch.setenv("MAX_CANDIDATES", bad_val)
+        with pytest.raises(ValueError, match="MAX_CANDIDATES"):
+            APIConfig.from_env()
+    monkeypatch.setenv("MAX_CANDIDATES", "500")
+
+    for bad_val in ("", "xyz", "0", "-1"):
+        monkeypatch.setenv("TORCH_NUM_THREADS", bad_val)
+        with pytest.raises(ValueError, match="TORCH_NUM_THREADS"):
+            APIConfig.from_env()
+
+
+# ---------------------------------------------------------------------------
+# RankRequest schema validation
+# ---------------------------------------------------------------------------
+
+
+def test_rank_request_validates_normalizes_and_rejects_invalid_inputs():
+    req = RankRequest(
+        candidate_stock_codes=["  SKU_A ", "SKU_B", "SKU_A", " SKU_C "],
+        customer_id=100,
+        country="  United Kingdom  ",
+        month=11,
+        top_k=2,
+        strategy="dcn",
+    )
+    assert req.candidate_stock_codes == ["SKU_A", "SKU_B", "SKU_C"]
+    assert req.country == "United Kingdom"
+    assert req.month == 11
+    assert req.top_k == 2
+    assert req.strategy == "dcn"
+
+    blank_country_req = RankRequest(candidate_stock_codes=["SKU_A"], country="   ")
+    assert blank_country_req.country is None
+    assert blank_country_req.month is None
+    assert blank_country_req.strategy == "auto"
+
+    for bad_kwargs in (
+        {"candidate_stock_codes": []},
+        {"candidate_stock_codes": ["   "]},
+        {"candidate_stock_codes": ["SKU_A"], "month": 0},
+        {"candidate_stock_codes": ["SKU_A"], "month": 13},
+        {"candidate_stock_codes": ["SKU_A"], "month": True},
+        {"candidate_stock_codes": ["SKU_A"], "customer_id": True},
+        {"candidate_stock_codes": ["SKU_A"], "customer_id": "100"},
+        {"candidate_stock_codes": ["SKU_A"], "top_k": 0},
+        {"candidate_stock_codes": ["SKU_A"], "top_k": False},
+        {"candidate_stock_codes": ["SKU_A"], "strategy": "xgboost"},
+        {"candidate_stock_codes": ["SKU_A"], "unexpected": 1},
+    ):
+        with pytest.raises(ValidationError):
+            RankRequest(**bad_kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Serving bundle loading & CustomerHistoryStore
+# ---------------------------------------------------------------------------
+
+
+def test_load_serving_bundle_and_history_store_validation(tmp_path: Path):
+    bundle_dir = _write_serving_bundle(tmp_path / "valid")
+    bundle = load_serving_bundle(bundle_dir)
+
+    assert len(bundle.history_store) == 1
+    assert bundle.history_store.get(100) == [1, 2]
+    # Customer 200 only had [PAD_UNK_IDX], so they are treated as cold-start.
+    assert bundle.history_store.get(200) is None
+    assert bundle.history_store.get(None) is None
+    assert bundle.history_store.get(9999) is None
+
+    # Missing required artifact files fail clearly.
+    for missing_name in (
+        MODEL_ARTIFACT_FILENAME,
+        MAPPINGS_ARTIFACT_FILENAME,
+        POPULARITY_ARTIFACT_FILENAME,
+        CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
+    ):
+        incomplete = _write_serving_bundle(tmp_path / f"missing_{missing_name}")
+        (incomplete / missing_name).unlink()
+        with pytest.raises(FileNotFoundError):
+            load_serving_bundle(incomplete)
+
+    # Out-of-bounds item mapping index vs model config is rejected.
+    oob_item = _write_serving_bundle(tmp_path / "oob_item")
+    (oob_item / MAPPINGS_ARTIFACT_FILENAME).write_text(
+        json.dumps({"item_to_idx": {"SKU_A": 99}, "country_to_idx": {"United Kingdom": 1}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="item_to_idx max index"):
+        load_serving_bundle(oob_item)
+
+    # Out-of-bounds country mapping index vs model config is rejected.
+    oob_country = _write_serving_bundle(tmp_path / "oob_country")
+    (oob_country / MAPPINGS_ARTIFACT_FILENAME).write_text(
+        json.dumps({"item_to_idx": {"SKU_A": 1}, "country_to_idx": {"United Kingdom": 99}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="country_to_idx max index"):
+        load_serving_bundle(oob_country)
+
+    # Out-of-bounds or null history entries are rejected.
+    oob_hist_path = tmp_path / "oob_hist.parquet"
+    pl.DataFrame(
+        {
+            "customer_id": pl.Series([1], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[99]], dtype=pl.List(pl.Int64)),
+        }
+    ).write_parquet(oob_hist_path)
+    with pytest.raises(ValueError, match="outside valid range"):
+        CustomerHistoryStore.from_parquet(oob_hist_path, max_item_idx=3)
+
+    null_hist_path = tmp_path / "null_hist.parquet"
+    pl.DataFrame(
+        {
+            "customer_id": pl.Series([1], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[None]], dtype=pl.List(pl.Int64)),
+        }
+    ).write_parquet(null_hist_path)
+    with pytest.raises(ValueError, match="null item index"):
+        CustomerHistoryStore.from_parquet(null_hist_path, max_item_idx=3)
+
+    null_cid_path = tmp_path / "null_cid.parquet"
+    pl.DataFrame(
+        {
+            "customer_id": pl.Series([None], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[1]], dtype=pl.List(pl.Int64)),
+        }
+    ).write_parquet(null_cid_path)
+    with pytest.raises(ValueError, match="null customer_id"):
+        CustomerHistoryStore.from_parquet(null_cid_path, max_item_idx=3)
+
+
+# ---------------------------------------------------------------------------
+# Pure Python ranking, cold-start routing & edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_rank_candidates_routing_cold_start_oov_and_top_k(tmp_path: Path):
+    bundle = load_serving_bundle(_write_serving_bundle(tmp_path / "bundle"))
+
+    # Returning customer under "auto" routes to DCN and tracks unknown candidates.
+    returning_res = rank_candidates(
+        bundle,
+        ["SKU_A", "SKU_B", "SKU_UNSEEN"],
+        customer_id=100,
+        country="United Kingdom",
+        month=11,
+    )
+    assert returning_res.model_used == "dcn"
+    assert returning_res.is_cold_start is False
+    assert returning_res.num_candidates == 3
+    assert returning_res.num_unknown_candidates == 1
+    assert len(returning_res.ranked_items) == 3
+    scores = [score for _, score in returning_res.ranked_items]
+    assert scores == sorted(scores, reverse=True)
+    assert returning_res.ranked_items[-1] == ("SKU_UNSEEN", 0.0)
+    assert all(0.0 < s < 1.0 for _, s in returning_res.ranked_items[:-1])
+
+    # All-unknown candidates under DCN return deterministic 0.0 scores without invoking the network.
+    all_unknown_res = rank_candidates(
+        bundle,
+        ["UNSEEN_1", "UNSEEN_2"],
+        customer_id=100,
+        strategy="dcn",
+    )
+    assert all_unknown_res.model_used == "dcn"
+    assert all_unknown_res.num_unknown_candidates == 2
+    assert all_unknown_res.ranked_items == [("UNSEEN_1", 0.0), ("UNSEEN_2", 0.0)]
+
+    # Anonymous / unseen / [0]-only customer under "auto" falls back to PopularityRanker.
+    for cold_cid in (None, 9999, 200):
+        cold_res = rank_candidates(
+            bundle,
+            ["SKU_A", "SKU_B", "SKU_UNSEEN"],
+            customer_id=cold_cid,
+            country="United Kingdom",
+        )
+        assert cold_res.model_used == "popularity"
+        assert cold_res.is_cold_start is True
+        assert cold_res.num_unknown_candidates == 1
+        assert cold_res.ranked_items == [("SKU_B", 1.0), ("SKU_A", 0.5), ("SKU_UNSEEN", 0.0)]
+
+    # Unseen / Unspecified / None country falls back to __GLOBAL__ popularity table.
+    global_res = rank_candidates(bundle, ["SKU_B", "SKU_A"], customer_id=None, country="Mars")
+    assert global_res.ranked_items == [("SKU_A", 1.0), ("SKU_B", 0.6)]
+
+    # Explicit strategy overrides work in both directions.
+    forced_dcn = rank_candidates(bundle, ["SKU_A"], customer_id=None, country=None, month=None, strategy="dcn")
+    assert forced_dcn.model_used == "dcn"
+    assert forced_dcn.is_cold_start is True
+    # Single-candidate N=1 returns a 1-element list cleanly (verifies squeeze(0) handling).
+    assert len(forced_dcn.ranked_items) == 1 and 0.0 < forced_dcn.ranked_items[0][1] < 1.0
+
+    forced_pop = rank_candidates(
+        bundle, ["SKU_A", "SKU_B", "SKU_C"], customer_id=100, country="United Kingdom", top_k=2, strategy="popularity"
+    )
+    assert forced_pop.model_used == "popularity"
+    assert forced_pop.is_cold_start is False
+    assert forced_pop.ranked_items == [("SKU_B", 1.0), ("SKU_A", 0.5)]
+
+
+# ---------------------------------------------------------------------------
+# FastAPI routes, readiness, error codes & Prometheus metrics
+# ---------------------------------------------------------------------------
+
+
+def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Path):
+    bundle_dir = _write_serving_bundle(tmp_path / "api_bundle")
+
+    # Unwarmed app reports live on /health but 503 on /ready and /v1/rank.
+    unloaded_app = create_app(config=APIConfig(artifacts_dir=str(bundle_dir)), warm_cache=False)
+    with TestClient(unloaded_app) as unloaded_client:
+        assert unloaded_client.get("/health").json() == {"status": "ok"}
+        assert unloaded_client.get("/ready").status_code == 503
+        assert unloaded_client.post("/v1/rank", json={"candidate_stock_codes": ["SKU_A"]}).status_code == 503
+
+    # Warmed app enforces torch_num_threads, max_candidates, and records Prometheus metrics.
+    cfg = APIConfig(artifacts_dir=str(bundle_dir), max_candidates=3, torch_num_threads=2)
+    with mock.patch("retail_ranker.api.app.torch.set_num_threads") as mock_threads:
+        app = create_app(config=cfg, warm_cache=True)
+        with TestClient(app) as client:
+            mock_threads.assert_called_once_with(2)
+            assert client.get("/health").status_code == 200
+            assert client.get("/ready").json() == {"status": "ready"}
+
+            dcn_before = RANK_REQUESTS_TOTAL.labels(model_used="dcn", is_cold_start="false")._value.get()
+            pop_before = RANK_REQUESTS_TOTAL.labels(model_used="popularity", is_cold_start="true")._value.get()
+            dcn_hist_before = PREDICTED_SCORE.labels(model_used="dcn")._sum.get()
+
+            # Returning customer -> DCN
+            resp_dcn = client.post(
+                "/v1/rank",
+                json={
+                    "customer_id": 100,
+                    "country": "United Kingdom",
+                    "month": 11,
+                    "candidate_stock_codes": ["SKU_A", "SKU_B", "SKU_UNSEEN"],
+                },
+            )
+            assert resp_dcn.status_code == 200
+            dcn_body = resp_dcn.json()
+            assert dcn_body["model_used"] == "dcn"
+            assert dcn_body["is_cold_start"] is False
+            assert dcn_body["num_candidates"] == 3
+            assert dcn_body["num_unknown_candidates"] == 1
+            assert [item["rank"] for item in dcn_body["items"]] == [1, 2, 3]
+            assert dcn_body["latency_ms"] >= 0.0
+
+            # Cold-start customer without month -> Popularity fallback
+            resp_pop = client.post(
+                "/v1/rank",
+                json={"country": "United Kingdom", "candidate_stock_codes": ["SKU_A", "SKU_B"], "top_k": 1},
+            )
+            assert resp_pop.status_code == 200
+            pop_body = resp_pop.json()
+            assert pop_body["model_used"] == "popularity"
+            assert pop_body["is_cold_start"] is True
+            assert pop_body["items"] == [{"stock_code": "SKU_B", "score": 1.0, "rank": 1}]
+
+            # Exceeding max_candidates returns 422; invalid schema returns 422.
+            too_many = client.post(
+                "/v1/rank",
+                json={"candidate_stock_codes": ["SKU_A", "SKU_B", "SKU_C", "SKU_D"]},
+            )
+            assert too_many.status_code == 422
+            bad_month = client.post(
+                "/v1/rank",
+                json={"candidate_stock_codes": ["SKU_A"], "month": 13},
+            )
+            assert bad_month.status_code == 422
+
+            # Custom and standard Prometheus metrics are exposed on /metrics.
+            metrics_resp = client.get("/metrics")
+            assert metrics_resp.status_code == 200
+            metrics_text = metrics_resp.text
+            assert "rank_requests_total" in metrics_text
+            assert "predicted_score_bucket" in metrics_text
+            assert "http_request_duration_seconds" in metrics_text
+            assert RANK_REQUESTS_TOTAL.labels(model_used="dcn", is_cold_start="false")._value.get() == dcn_before + 1.0
+            assert (
+                RANK_REQUESTS_TOTAL.labels(model_used="popularity", is_cold_start="true")._value.get()
+                == pop_before + 1.0
+            )
+            assert PREDICTED_SCORE.labels(model_used="dcn")._sum.get() > dcn_hist_before

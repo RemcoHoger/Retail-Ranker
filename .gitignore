@@ -226,3 +226,4 @@ __marimo__/
 src/legacy/
 data/
 mlruns/
+models/
