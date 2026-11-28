@@ -1,0 +1,37 @@
+# Version control & editor artifacts
+.git
+.gitignore
+.dockerignore
+
+# Virtual environments & Python build caches
+venv
+.venv
+**/__pycache__
+*.py[cod]
+*.egg-info
+
+# Data, trained artifacts, and experiment tracking (mounted at runtime, never baked in)
+data/
+models/
+mlruns/
+
+# Tests, docs, helper scripts, and legacy code
+tests/
+docs/
+scripts/
+src/legacy/
+
+# Orchestration, telemetry, and container config
+infra/dagster/
+infra/grafana/
+infra/telemetry/
+infra/docker-compose.yaml
+
+# Tool caches & non-serving project files
+.pytest_cache/
+.ruff_cache/
+.benchmarks/
+.coverage
+Makefile
+README.md
+requirements.txt

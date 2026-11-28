@@ -22,3 +22,8 @@ omit = ["*/__pycache__/*", "/tmp/*"]
 [tool.coverage.report]
 ignore_errors = true
 show_missing = true
+
+[tool.pytest.ini_options]
+markers = [
+    "docker: live Docker container integration tests requiring the Docker daemon and built image",
+]
