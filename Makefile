@@ -22,7 +22,3 @@ docker-up:
 docker-down:
 	docker compose -f infra/docker-compose.yaml down
 
-.PHONY: test-docker
-test-docker:
-	pytest -v -m docker tests/integration/test_docker_container.py
-
