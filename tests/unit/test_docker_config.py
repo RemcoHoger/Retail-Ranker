@@ -8,6 +8,7 @@ running Docker daemon so regressions are caught on every ``make test`` run.
 from importlib import metadata
 import json
 from pathlib import Path
+import tomllib
 
 import yaml
 
@@ -23,6 +24,7 @@ GRAFANA_DATASOURCE_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "da
 GRAFANA_DASHBOARDS_PROV_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "dashboards" / "dashboards.yml"
 GRAFANA_DASHBOARD_JSON_PATH = REPO_ROOT / "infra" / "grafana" / "dashboards" / "retail_ranker.json"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 EXPECTED_SERVING_PACKAGES = frozenset(
     {
@@ -241,3 +243,6 @@ def test_github_actions_ci_cd_workflow_contract():
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
     assert "refs/heads/main" in publish["if"]
     assert any(step.get("with", {}).get("registry") == "ghcr.io" for step in publish["steps"])
+
+    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    assert "." in pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]

@@ -24,6 +24,7 @@ ignore_errors = true
 show_missing = true
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 markers = [
     "docker: live Docker container integration tests requiring the Docker daemon and built image",
     "live: live end-to-end tests targeting an already-running Docker Compose monitoring stack",
