@@ -16,6 +16,12 @@ SERVING_REQUIREMENTS_PATH = REPO_ROOT / "requirements-serving.txt"
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 DOCKERFILE_PATH = REPO_ROOT / "infra" / "build" / "Dockerfile"
 COMPOSE_PATH = REPO_ROOT / "infra" / "docker-compose.yaml"
+PROMETHEUS_CONFIG_PATH = REPO_ROOT / "infra" / "telemetry" / "prometheus.yml"
+ALERT_RULES_PATH = REPO_ROOT / "infra" / "telemetry" / "alert_rules.yml"
+ALERTMANAGER_CONFIG_PATH = REPO_ROOT / "infra" / "telemetry" / "alertmanager.yml"
+GRAFANA_DATASOURCE_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "datasources" / "prometheus.yml"
+GRAFANA_DASHBOARDS_PROV_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "dashboards" / "dashboards.yml"
+GRAFANA_DASHBOARD_JSON_PATH = REPO_ROOT / "infra" / "grafana" / "dashboards" / "retail_ranker.json"
 
 EXPECTED_SERVING_PACKAGES = frozenset(
     {
@@ -119,21 +125,90 @@ def test_dockerfile_enforces_multistage_non_root_healthcheck_and_exec_cmd():
     assert "--workers" not in cmd_args
 
 
-def test_docker_compose_api_service_contract():
+def test_docker_compose_monitoring_stack_contract():
     compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
-    assert "services" in compose and "api" in compose["services"]
-    api = compose["services"]["api"]
+    services = compose["services"]
+    assert set(services.keys()) == {"api", "prometheus", "alertmanager", "grafana"}
+    assert "mlflow" not in services and "dagster" not in services
 
+    api = services["api"]
     assert api["build"] == {"context": "..", "dockerfile": "infra/build/Dockerfile"}
     assert api["image"] == "retail-ranker-api:latest"
     assert "../models:/app/models:ro" in api["volumes"]
     assert "${API_PORT:-8000}:8000" in api["ports"]
-
-    env = api["environment"]
-    assert env["MODELS_DIR"] == "/app/models"
-    assert str(env["MAX_CANDIDATES"]) == "500"
-    assert str(env["TORCH_NUM_THREADS"]) == "2"
-
-    healthcheck_cmd = " ".join(api["healthcheck"]["test"])
-    assert "/ready" in healthcheck_cmd
+    assert api["environment"]["MODELS_DIR"] == "/app/models"
+    assert str(api["environment"]["MAX_CANDIDATES"]) == "500"
+    assert str(api["environment"]["TORCH_NUM_THREADS"]) == "2"
+    assert "/ready" in " ".join(api["healthcheck"]["test"])
     assert "mem_limit" in api and "cpus" in api
+
+    prometheus = services["prometheus"]
+    assert not prometheus["image"].endswith(":latest")
+    assert "${PROMETHEUS_PORT:-9090}:9090" in prometheus["ports"]
+    assert "./telemetry/prometheus.yml:/etc/prometheus/prometheus.yml:ro" in prometheus["volumes"]
+    assert "./telemetry/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro" in prometheus["volumes"]
+    assert prometheus["depends_on"]["api"]["condition"] == "service_healthy"
+    assert prometheus["depends_on"]["alertmanager"]["condition"] == "service_healthy"
+    assert "/-/ready" in " ".join(prometheus["healthcheck"]["test"])
+
+    alertmanager = services["alertmanager"]
+    assert not alertmanager["image"].endswith(":latest")
+    assert "${ALERTMANAGER_PORT:-9093}:9093" in alertmanager["ports"]
+    assert "./telemetry/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" in alertmanager["volumes"]
+    assert "/-/ready" in " ".join(alertmanager["healthcheck"]["test"])
+
+    grafana = services["grafana"]
+    assert not grafana["image"].endswith(":latest")
+    assert "${GRAFANA_PORT:-3000}:3000" in grafana["ports"]
+    assert "./grafana/provisioning:/etc/grafana/provisioning:ro" in grafana["volumes"]
+    assert "./grafana/dashboards:/var/lib/grafana/dashboards:ro" in grafana["volumes"]
+    assert grafana["depends_on"]["prometheus"]["condition"] == "service_healthy"
+    assert "/api/health" in " ".join(grafana["healthcheck"]["test"])
+
+
+def test_prometheus_alertmanager_and_alert_rules_configs():
+    prom = yaml.safe_load(PROMETHEUS_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert prom["global"]["scrape_interval"] == "5s"
+    assert prom["global"]["evaluation_interval"] == "5s"
+    assert "/etc/prometheus/alert_rules.yml" in prom["rule_files"]
+    assert prom["alerting"]["alertmanagers"][0]["static_configs"][0]["targets"] == ["alertmanager:9093"]
+    scrape = prom["scrape_configs"][0]
+    assert scrape["job_name"] == "retail-ranker-api"
+    assert scrape["metrics_path"] == "/metrics"
+    assert scrape["static_configs"][0]["targets"] == ["api:8000"]
+
+    rules_doc = yaml.safe_load(ALERT_RULES_PATH.read_text(encoding="utf-8"))
+    rules = rules_doc["groups"][0]["rules"]
+    alert_rule = next(r for r in rules if r["alert"] == "HighColdStartFallbackRatio")
+    assert alert_rule["for"] == "15s"
+    expr = " ".join(alert_rule["expr"].split())
+    assert 'sum(rate(rank_requests_total{is_cold_start="true"}[5m]))' in expr
+    assert "clamp_min" in expr
+    assert ">= 5" in expr
+
+    am = yaml.safe_load(ALERTMANAGER_CONFIG_PATH.read_text(encoding="utf-8"))
+    assert am["route"]["receiver"] == "null"
+    assert any(rec["name"] == "null" for rec in am["receivers"])
+
+
+def test_grafana_provisioning_and_dashboard_json():
+    ds = yaml.safe_load(GRAFANA_DATASOURCE_PATH.read_text(encoding="utf-8"))
+    prom_ds = ds["datasources"][0]
+    assert prom_ds["uid"] == "prometheus"
+    assert prom_ds["type"] == "prometheus"
+    assert prom_ds["url"] == "http://prometheus:9090"
+    assert prom_ds["isDefault"] is True
+
+    prov = yaml.safe_load(GRAFANA_DASHBOARDS_PROV_PATH.read_text(encoding="utf-8"))
+    assert prov["providers"][0]["options"]["path"] == "/var/lib/grafana/dashboards"
+
+    dashboard = json.loads(GRAFANA_DASHBOARD_JSON_PATH.read_text(encoding="utf-8"))
+    assert dashboard["uid"] == "retail-ranker-overview"
+    panels = dashboard["panels"]
+    assert len(panels) == 3
+    for panel in panels:
+        assert panel["datasource"]["uid"] == "prometheus"
+    exprs = [panel["targets"][0]["expr"] for panel in panels]
+    assert any('handler="/v1/rank"' in expr and "http_request_duration_seconds_bucket" in expr for expr in exprs)
+    assert any("rank_requests_total" in expr and "clamp_min" in expr for expr in exprs)
+    assert any("predicted_score_sum" in expr and "predicted_score_count" in expr for expr in exprs)

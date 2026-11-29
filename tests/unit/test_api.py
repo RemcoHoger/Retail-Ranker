@@ -331,6 +331,14 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
             assert client.get("/health").status_code == 200
             assert client.get("/ready").json() == {"status": "ready"}
 
+            initial_metrics = client.get("/metrics").text
+            for model_used in ("dcn", "popularity"):
+                for is_cold_start in ("true", "false"):
+                    assert (
+                        f'rank_requests_total{{is_cold_start="{is_cold_start}",model_used="{model_used}"}}'
+                        in initial_metrics
+                    )
+
             dcn_before = RANK_REQUESTS_TOTAL.labels(model_used="dcn", is_cold_start="false")._value.get()
             pop_before = RANK_REQUESTS_TOTAL.labels(model_used="popularity", is_cold_start="true")._value.get()
             dcn_hist_before = PREDICTED_SCORE.labels(model_used="dcn")._sum.get()

@@ -38,6 +38,11 @@ RANK_REQUESTS_TOTAL = Counter(
     "Total number of candidate ranking requests served.",
     labelnames=("model_used", "is_cold_start"),
 )
+# Pre-initialize all label series to 0.0 so rate() captures the very first request after startup.
+for _model_used in ("dcn", "popularity"):
+    for _is_cold_start in ("true", "false"):
+        RANK_REQUESTS_TOTAL.labels(model_used=_model_used, is_cold_start=_is_cold_start)
+
 PREDICTED_SCORE = Histogram(
     "predicted_score",
     "Distribution of predicted candidate scores by serving model.",

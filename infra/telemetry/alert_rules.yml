@@ -1,0 +1,20 @@
+groups:
+  - name: retail_ranker_alerts
+    rules:
+      - alert: HighColdStartFallbackRatio
+        expr: |
+          (
+            sum(rate(rank_requests_total{is_cold_start="true"}[5m]))
+            /
+            clamp_min(sum(rate(rank_requests_total[5m])), 1e-9)
+          ) > 0.5
+          and sum(increase(rank_requests_total[5m])) >= 5
+        for: 15s
+        labels:
+          severity: warning
+          service: retail-ranker-api
+        annotations:
+          summary: "Cold-start popularity fallback ratio exceeds 50%"
+          description: >-
+            Over 50% of recent ranking requests fell back to the Popularity
+            baseline instead of personalized DCN inference.
