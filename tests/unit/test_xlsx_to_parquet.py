@@ -135,7 +135,9 @@ def test_convert_xlsx_to_parquet_handles_large_dataset(tmp_path: Path):
 
     mock_sheets = {
         "Year 2009-2010": pd.DataFrame({"Invoice": range(row_count), "Price": np.full(row_count, 1.5)}),
-        "Year 2010-2011": pd.DataFrame({"Invoice": [f"A{i}" for i in range(row_count)], "Price": np.full(row_count, 2.5)}),
+        "Year 2010-2011": pd.DataFrame(
+            {"Invoice": [f"A{i}" for i in range(row_count)], "Price": np.full(row_count, 2.5)}
+        ),
     }
 
     with mock.patch("scripts.xlsx_to_parquet.pd.read_excel", return_value=mock_sheets):

@@ -22,6 +22,7 @@ ALERTMANAGER_CONFIG_PATH = REPO_ROOT / "infra" / "telemetry" / "alertmanager.yml
 GRAFANA_DATASOURCE_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "datasources" / "prometheus.yml"
 GRAFANA_DASHBOARDS_PROV_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "dashboards" / "dashboards.yml"
 GRAFANA_DASHBOARD_JSON_PATH = REPO_ROOT / "infra" / "grafana" / "dashboards" / "retail_ranker.json"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 EXPECTED_SERVING_PACKAGES = frozenset(
     {
@@ -212,3 +213,31 @@ def test_grafana_provisioning_and_dashboard_json():
     assert any('handler="/v1/rank"' in expr and "http_request_duration_seconds_bucket" in expr for expr in exprs)
     assert any("rank_requests_total" in expr and "clamp_min" in expr for expr in exprs)
     assert any("predicted_score_sum" in expr and "predicted_score_count" in expr for expr in exprs)
+
+
+def test_github_actions_ci_cd_workflow_contract():
+    workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert workflow["permissions"] == {"contents": "read"}
+
+    jobs = workflow["jobs"]
+    assert set(jobs.keys()) == {"lint-and-test", "docker-verify", "publish-image"}
+
+    lint_test = jobs["lint-and-test"]
+    lint_cmd = "\n".join(step.get("run", "") for step in lint_test["steps"])
+    assert "ruff check" in lint_cmd
+    assert "ruff format --check" in lint_cmd
+    assert "--fail-under=95" in lint_cmd
+
+    docker_verify = jobs["docker-verify"]
+    assert docker_verify["needs"] == "lint-and-test"
+    docker_cmd = "\n".join(step.get("run", "") for step in docker_verify["steps"])
+    assert "pytest -v -m docker tests/integration/test_docker_container.py" in docker_cmd
+    assert "docker compose -f infra/docker-compose.yaml up -d --wait --no-build" in docker_cmd
+    assert "pytest -v -m live tests/integration/test_monitoring_stack.py" in docker_cmd
+    assert "docker compose -f infra/docker-compose.yaml down" in docker_cmd
+
+    publish = jobs["publish-image"]
+    assert publish["needs"] == "docker-verify"
+    assert publish["permissions"] == {"contents": "read", "packages": "write"}
+    assert "refs/heads/main" in publish["if"]
+    assert any(step.get("with", {}).get("registry") == "ghcr.io" for step in publish["steps"])
