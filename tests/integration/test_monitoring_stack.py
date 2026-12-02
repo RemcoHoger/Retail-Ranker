@@ -208,4 +208,4 @@ def test_live_grafana_provisions_prometheus_datasource_and_dashboard():
         dash_resp = client.get("/api/dashboards/uid/retail-ranker-overview")
         assert dash_resp.status_code == 200, dash_resp.text
         panels = dash_resp.json()["dashboard"]["panels"]
-        assert len(panels) == 3
+        assert len(panels) == 6

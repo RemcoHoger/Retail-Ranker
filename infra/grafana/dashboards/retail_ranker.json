@@ -5,7 +5,7 @@
   "tags": ["retail-ranker", "ml-serving"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -15,7 +15,7 @@
     {
       "id": 1,
       "type": "timeseries",
-      "title": "HTTP p95 Inference Latency (/v1/rank)",
+      "title": "Request Throughput & Error Rate (/v1/rank)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -29,13 +29,14 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{handler=\"/v1/rank\"}[5m])))",
-          "legendFormat": "p95 latency"
+          "expr": "sum by (status) (rate(http_requests_total{handler=\"/v1/rank\"}[5m]))",
+          "legendFormat": "{{status}}"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "s"
+          "unit": "reqps",
+          "min": 0
         },
         "overrides": []
       }
@@ -43,7 +44,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Cold-Start Fallback Ratio (%)",
+      "title": "HTTP Inference Latency (/v1/rank)",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -51,6 +52,40 @@
       "gridPos": {
         "x": 12,
         "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{handler=\"/v1/rank\"}[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{handler=\"/v1/rank\"}[5m])))",
+          "legendFormat": "p50"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Cold-Start Fallback Ratio (%)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
         "w": 12,
         "h": 8
       },
@@ -84,7 +119,7 @@
       }
     },
     {
-      "id": 3,
+      "id": 4,
       "type": "timeseries",
       "title": "Mean Predicted Score by Model",
       "datasource": {
@@ -92,9 +127,9 @@
         "uid": "prometheus"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 8,
-        "w": 24,
+        "w": 12,
         "h": 8
       },
       "targets": [
@@ -108,6 +143,110 @@
         "defaults": {
           "min": 0,
           "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "API Memory Usage (RSS vs. 1 GiB Cap)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_resident_memory_bytes{job=\"retail-ranker-api\"}",
+          "legendFormat": "RSS"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "max": 1073741824,
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 805306368
+              },
+              {
+                "color": "red",
+                "value": 966367641
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "API CPU Usage (Cores vs. 2.0 Cap)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(process_cpu_seconds_total{job=\"retail-ranker-api\"}[1m])",
+          "legendFormat": "CPU cores"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "max": 2,
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1.5
+              },
+              {
+                "color": "red",
+                "value": 1.8
+              }
+            ]
+          }
         },
         "overrides": []
       }
