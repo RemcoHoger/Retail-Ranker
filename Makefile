@@ -22,3 +22,11 @@ docker-up:
 docker-down:
 	docker compose -f infra/docker-compose.yaml down
 
+.PHONY: demo
+demo:
+	python -m scripts.demo_traffic
+
+.PHONY: demo-alerts
+demo-alerts:
+	python -m scripts.demo_traffic --trigger-alerts
+
