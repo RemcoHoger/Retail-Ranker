@@ -23,7 +23,7 @@ ALERTMANAGER_CONFIG_PATH = REPO_ROOT / "infra" / "telemetry" / "alertmanager.yml
 GRAFANA_DATASOURCE_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "datasources" / "prometheus.yml"
 GRAFANA_DASHBOARDS_PROV_PATH = REPO_ROOT / "infra" / "grafana" / "provisioning" / "dashboards" / "dashboards.yml"
 GRAFANA_DASHBOARD_JSON_PATH = REPO_ROOT / "infra" / "grafana" / "dashboards" / "retail_ranker.json"
-CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "cicd.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 
 EXPECTED_SERVING_PACKAGES = frozenset(
@@ -208,16 +208,30 @@ def test_grafana_provisioning_and_dashboard_json():
     dashboard = json.loads(GRAFANA_DASHBOARD_JSON_PATH.read_text(encoding="utf-8"))
     assert dashboard["uid"] == "retail-ranker-overview"
     panels = dashboard["panels"]
-    assert len(panels) == 3
+    assert len(panels) == 6
+    assert len({panel["id"] for panel in panels}) == 6
     for panel in panels:
         assert panel["datasource"]["uid"] == "prometheus"
-    exprs = [panel["targets"][0]["expr"] for panel in panels]
-    assert any('handler="/v1/rank"' in expr and "http_request_duration_seconds_bucket" in expr for expr in exprs)
+    exprs = [target["expr"] for panel in panels for target in panel["targets"]]
+    assert any(
+        'handler="/v1/rank"' in expr and "http_requests_total" in expr and "by (status)" in expr for expr in exprs
+    )
+    assert any(
+        'handler="/v1/rank"' in expr and "http_request_duration_seconds_bucket" in expr and "0.95" in expr
+        for expr in exprs
+    )
+    assert any(
+        'handler="/v1/rank"' in expr and "http_request_duration_seconds_bucket" in expr and "0.50" in expr
+        for expr in exprs
+    )
     assert any("rank_requests_total" in expr and "clamp_min" in expr for expr in exprs)
     assert any("predicted_score_sum" in expr and "predicted_score_count" in expr for expr in exprs)
+    assert any('process_resident_memory_bytes{job="retail-ranker-api"}' in expr for expr in exprs)
+    assert any('process_cpu_seconds_total{job="retail-ranker-api"}' in expr for expr in exprs)
 
 
 def test_github_actions_ci_cd_workflow_contract():
+    assert not (REPO_ROOT / ".github" / "workflows" / "ci.yml").exists()
     workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"))
     assert workflow["permissions"] == {"contents": "read"}
 
@@ -233,6 +247,7 @@ def test_github_actions_ci_cd_workflow_contract():
     docker_verify = jobs["docker-verify"]
     assert docker_verify["needs"] == "lint-and-test"
     docker_cmd = "\n".join(step.get("run", "") for step in docker_verify["steps"])
+    assert "python scripts/generate_synthetic_models.py" in docker_cmd
     assert "pytest -v -m docker tests/integration/test_docker_container.py" in docker_cmd
     assert "docker compose -f infra/docker-compose.yaml up -d --wait --no-build" in docker_cmd
     assert "pytest -v -m live tests/integration/test_monitoring_stack.py" in docker_cmd
