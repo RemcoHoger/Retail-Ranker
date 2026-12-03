@@ -247,7 +247,7 @@ def test_github_actions_ci_cd_workflow_contract():
     docker_verify = jobs["docker-verify"]
     assert docker_verify["needs"] == "lint-and-test"
     docker_cmd = "\n".join(step.get("run", "") for step in docker_verify["steps"])
-    assert "python scripts/generate_synthetic_models.py" in docker_cmd
+    assert "python -m scripts.generate_synthetic_models" in docker_cmd
     assert "pytest -v -m docker tests/integration/test_docker_container.py" in docker_cmd
     assert "docker compose -f infra/docker-compose.yaml up -d --wait --no-build" in docker_cmd
     assert "pytest -v -m live tests/integration/test_monitoring_stack.py" in docker_cmd

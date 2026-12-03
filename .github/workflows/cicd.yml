@@ -88,7 +88,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Generate synthetic serving bundle for CI container tests
-        run: python scripts/generate_synthetic_models.py
+        run: python -m scripts.generate_synthetic_models
 
       - name: Run Docker container integration tests
         run: pytest -v -m docker tests/integration/test_docker_container.py

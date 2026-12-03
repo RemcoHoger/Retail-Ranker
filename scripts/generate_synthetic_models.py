@@ -6,8 +6,8 @@ Creates the four artifacts required by ``retail_ranker.api.serving.load_serving_
 ``0644`` files) for non-root Docker ``appuser``.
 
 Examples:
-    python scripts/generate_synthetic_models.py
-    python scripts/generate_synthetic_models.py --output-dir models --seed 42
+    python -m scripts.generate_synthetic_models
+    python -m scripts.generate_synthetic_models --output-dir models --seed 42
 
 Dependencies:
     - ``polars`` and ``torch``
