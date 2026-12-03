@@ -28,4 +28,5 @@ pythonpath = ["."]
 markers = [
     "docker: live Docker container integration tests requiring the Docker daemon and built image",
     "live: live end-to-end tests targeting an already-running Docker Compose monitoring stack",
+    "k8s: live Kubernetes (kind) deployment integration tests requiring kind, kubectl, and a running cluster",
 ]

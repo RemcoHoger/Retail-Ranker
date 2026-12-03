@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: retail-ranker-api
+  namespace: retail-ranker
+  labels:
+    app: retail-ranker-api
+spec:
+  type: NodePort
+  selector:
+    app: retail-ranker-api
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      nodePort: 30080
+      protocol: TCP

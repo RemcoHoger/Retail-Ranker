@@ -1,0 +1,34 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+replicas:
+  - name: retail-ranker-api
+    count: 1
+configMapGenerator:
+  - name: retail-ranker-config
+    behavior: merge
+    literals:
+      - APP_ENV=dev
+      - MAX_CANDIDATES=500
+      - TORCH_NUM_THREADS=1
+patches:
+  - target:
+      kind: Deployment
+      name: retail-ranker-api
+      namespace: retail-ranker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: retail-ranker-api
+        namespace: retail-ranker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api
+                resources:
+                  limits:
+                    cpu: "1"
+                    memory: "512Mi"

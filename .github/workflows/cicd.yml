@@ -48,7 +48,7 @@ jobs:
 
       - name: Run unit and pipeline integration tests with coverage gate
         run: |
-          coverage run -m pytest -v -p no:warnings -m "not docker and not live" .
+          coverage run -m pytest -v -p no:warnings -m "not docker and not live and not k8s" .
           coverage report --fail-under=95
 
   docker-verify:

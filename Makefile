@@ -30,3 +30,21 @@ demo:
 demo-alerts:
 	python -m scripts.demo_traffic --trigger-alerts
 
+K8S_CLUSTER_NAME ?= retail-ranker
+K8S_ENV ?= dev
+
+.PHONY: k8s-up
+k8s-up:
+	kind get clusters | grep -qx $(K8S_CLUSTER_NAME) || kind create cluster --name $(K8S_CLUSTER_NAME) --config infra/k8s/kind-config.yaml
+	$(MAKE) k8s-deploy K8S_ENV=$(K8S_ENV)
+
+.PHONY: k8s-deploy
+k8s-deploy:
+	kind load docker-image retail-ranker-api:latest --name $(K8S_CLUSTER_NAME)
+	kubectl apply -k infra/k8s/overlays/$(K8S_ENV)
+	kubectl -n retail-ranker rollout status deployment/retail-ranker-api --timeout=120s
+
+.PHONY: k8s-down
+k8s-down:
+	kind delete cluster --name $(K8S_CLUSTER_NAME)
+

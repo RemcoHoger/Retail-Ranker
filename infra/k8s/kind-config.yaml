@@ -1,0 +1,15 @@
+# Run `kind create cluster` from the repository root (as `make k8s-up` does)
+# so `./models` resolves to the project's persisted serving artifacts.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: retail-ranker
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8001
+        protocol: TCP
+    extraMounts:
+      - hostPath: ./models
+        containerPath: /var/models
+        readOnly: true
