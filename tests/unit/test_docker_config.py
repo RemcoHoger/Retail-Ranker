@@ -225,7 +225,10 @@ def test_grafana_provisioning_and_dashboard_json():
         for expr in exprs
     )
     assert any("rank_requests_total" in expr and "clamp_min" in expr for expr in exprs)
-    assert any("predicted_score_sum" in expr and "predicted_score_count" in expr for expr in exprs)
+    assert any(
+        "sum by (model_used)" in expr and "predicted_score_sum" in expr and "predicted_score_count" in expr
+        for expr in exprs
+    )
     assert any('process_resident_memory_bytes{job="retail-ranker-api"}' in expr for expr in exprs)
     assert any('process_cpu_seconds_total{job="retail-ranker-api"}' in expr for expr in exprs)
 
@@ -261,3 +264,19 @@ def test_github_actions_ci_cd_workflow_contract():
 
     pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     assert "." in pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]
+    assert "configs" in pyproject["tool"]["coverage"]["run"]["source"]
+
+
+def test_makefile_phony_targets_match_defined_rules():
+    makefile_lines = (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines()
+    phony_targets: set[str] = set()
+    defined_targets: set[str] = set()
+    for line in makefile_lines:
+        stripped = line.strip()
+        if stripped.startswith(".PHONY:"):
+            phony_targets.update(stripped.split(":", maxsplit=1)[1].split())
+        elif ":" in line and not line.startswith(("\t", " ", "#", ".")) and "?=" not in line:
+            defined_targets.add(line.split(":", maxsplit=1)[0].strip())
+
+    assert {"docker-build", "docker-up", "docker-down"}.issubset(phony_targets)
+    assert phony_targets.issubset(defined_targets)

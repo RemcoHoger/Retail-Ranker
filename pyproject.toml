@@ -16,7 +16,7 @@ module_name = "infra.dagster"
 code_location_name = "retail_ranker"
 
 [tool.coverage.run]
-source = ["src/retail_ranker", "infra/dagster", "scripts"]
+source = ["src/retail_ranker", "configs", "infra/dagster", "scripts"]
 omit = ["*/__pycache__/*", "/tmp/*"]
 
 [tool.coverage.report]

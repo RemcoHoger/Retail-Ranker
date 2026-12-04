@@ -1013,3 +1013,21 @@ def test_main_rejects_invalid_arguments(tmp_path: Path):
     }
     with pytest.raises(ValueError, match="Duplicate index 1 found in item_to_idx"):
         main(feature_outputs=dup_outputs, artifacts_dir=None, enable_mlflow=False)
+
+    # Empty country_to_idx or item_to_idx must fail DCNConfig validation BEFORE opening any MLflow run.
+    for empty_mappings, err_pattern in (
+        ({"item_to_idx": {"SKU_1": 1}, "country_to_idx": {}}, "num_countries must be >= 1"),
+        ({"item_to_idx": {}, "country_to_idx": {"UK": 1}}, "num_items must be >= 1"),
+    ):
+        fail_mlflow = _make_mock_mlflow()
+        with mock.patch("retail_ranker.training.mlflow", fail_mlflow):
+            with pytest.raises(ValueError, match=err_pattern):
+                main(
+                    feature_outputs={**valid_outputs, "mappings": empty_mappings},
+                    artifacts_dir=None,
+                    enable_mlflow=True,
+                    mlflow_experiment_name="no-orphan-exp",
+                )
+        fail_mlflow.set_tracking_uri.assert_not_called()
+        fail_mlflow.set_experiment.assert_not_called()
+        fail_mlflow.start_run.assert_not_called()

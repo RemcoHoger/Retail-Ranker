@@ -28,7 +28,11 @@ from retail_ranker.features import (
     POPULARITY_ARTIFACT_FILENAME,
     main as run_feature_pipeline,
 )
-from retail_ranker.models import MODEL_ARTIFACT_FILENAME
+from retail_ranker.models import (
+    HISTORY_AGGREGATION_MEAN,
+    MODEL_ARTIFACT_FILENAME,
+    load_model_artifact,
+)
 from retail_ranker.training import METRICS_ARTIFACT_FILENAME, main as run_training_pipeline
 
 
@@ -266,3 +270,74 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         assert metrics_resp.status_code == 200
         assert "rank_requests_total" in metrics_resp.text
         assert "predicted_score_bucket" in metrics_resp.text
+
+
+def test_unmocked_mean_pooling_pipeline_reload_and_serving(tmp_path: Path):
+    raw_parquet = _build_raw_transactions_parquet(tmp_path / "raw_mean.parquet")
+
+    df = load_data(raw_parquet)
+    df = normalize_column_names(df)
+    df = clean_object_columns(df)
+    df = delete_invalid_rows_and_unecessary_columns(df)
+    df = filter_administrative_products(df)
+    cleaned_df = deduplicate_rows(df)
+
+    feature_outputs = run_feature_pipeline(
+        df=cleaned_df,
+        train_fraction=0.8,
+        max_history_len=5,
+        num_negatives=2,
+        seed=42,
+    )
+
+    artifacts_dir = tmp_path / "models_mean"
+    run_training_pipeline(
+        feature_outputs=feature_outputs,
+        artifacts_dir=artifacts_dir,
+        epochs=1,
+        batch_size=8,
+        max_history_len=5,
+        history_aggregation=HISTORY_AGGREGATION_MEAN,
+        eval_k=2,
+        num_eval_negatives=3,
+        seed=42,
+        enable_mlflow=False,
+    )
+
+    reloaded = load_model_artifact(artifacts_dir / MODEL_ARTIFACT_FILENAME)
+    assert reloaded.config.history_aggregation == HISTORY_AGGREGATION_MEAN
+
+    app = create_app(config=APIConfig(artifacts_dir=str(artifacts_dir)))
+    with TestClient(app) as client:
+        assert client.get("/ready").status_code == 200
+
+        returning_resp = client.post(
+            "/v1/rank",
+            json={
+                "customer_id": 1001,
+                "country": "United Kingdom",
+                "month": 11,
+                "candidate_stock_codes": ["SKU_1", "SKU_2", "SKU_6"],
+            },
+        )
+        assert returning_resp.status_code == 200
+        returning_body = returning_resp.json()
+        assert returning_body["model_used"] == "dcn"
+        assert returning_body["is_cold_start"] is False
+        scores = [item["score"] for item in returning_body["items"]]
+        assert scores == sorted(scores, reverse=True)
+        assert all(0.0 < s < 1.0 for s in scores)
+
+        cold_dcn_resp = client.post(
+            "/v1/rank",
+            json={
+                "country": "United Kingdom",
+                "candidate_stock_codes": ["SKU_1", "SKU_2"],
+                "strategy": "dcn",
+            },
+        )
+        assert cold_dcn_resp.status_code == 200
+        cold_dcn_body = cold_dcn_resp.json()
+        assert cold_dcn_body["model_used"] == "dcn"
+        assert cold_dcn_body["is_cold_start"] is True
+        assert all(0.0 < item["score"] < 1.0 for item in cold_dcn_body["items"])

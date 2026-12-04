@@ -93,6 +93,8 @@ class CustomerHistoryStore:
 
         Raises:
             FileNotFoundError: If ``path`` does not exist or is not a file.
+            TypeError: If ``customer_id`` does not have an integer dtype or
+                ``history_item_indices`` does not have a List-of-integer dtype.
             ValueError: If required columns are missing, nulls exist, or any
                 index falls outside ``[0, max_item_idx]``.
         """
@@ -101,6 +103,19 @@ class CustomerHistoryStore:
 
         df = pl.read_parquet(path)
         validate_dataframe(df, HISTORY_STORE_REQUIRED_COLUMNS, "customer histories store", allow_empty=True)
+
+        customer_id_dtype = df.schema["customer_id"]
+        if not customer_id_dtype.is_integer():
+            raise TypeError(
+                f'Column "customer_id" must have an integer dtype for customer histories store, got {customer_id_dtype}'
+            )
+
+        history_dtype = df.schema["history_item_indices"]
+        if not isinstance(history_dtype, pl.List) or not history_dtype.inner.is_integer():
+            raise TypeError(
+                'Column "history_item_indices" must have a List of integer dtype for customer histories store, '
+                f"got {history_dtype}"
+            )
 
         histories: dict[int, list[int]] = {}
         for customer_id, raw_history in df.select(["customer_id", "history_item_indices"]).iter_rows():

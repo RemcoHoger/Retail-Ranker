@@ -90,8 +90,12 @@ def test_generate_synthetic_serving_bundle_is_deterministic_for_same_seed(tmp_pa
 
 
 def test_generate_synthetic_serving_bundle_rejects_invalid_inputs(tmp_path: Path):
+    for blank_dir in ("", "   ", Path("   ")):
+        with pytest.raises(ValueError, match="output_dir must not be empty"):
+            generate_synthetic_serving_bundle(blank_dir)
+
     with pytest.raises(ValueError, match="output_dir must not be empty"):
-        generate_synthetic_serving_bundle("   ")
+        main(["--output-dir", ""])
 
     existing_file = tmp_path / "not_a_dir.txt"
     existing_file.write_text("x", encoding="utf-8")

@@ -213,6 +213,7 @@ def test_clean_object_columns_handles_empty_frame_all_null_and_nullable_dates():
             "description": [None, None],
             "stock_code": [None, None],
             "country": [None, None],
+            "customer_id": [None, None],
             "invoice_date": [None, None],
         }
     )
@@ -222,6 +223,44 @@ def test_clean_object_columns_handles_empty_frame_all_null_and_nullable_dates():
     assert all_null_result["stock_code"].dtype == pl.Utf8
     assert all_null_result["country"].dtype == pl.Utf8
     assert all_null_result["country"].to_list() == [None, None]
+    assert all_null_result["customer_id"].dtype == pl.Int64
+    assert all_null_result["customer_id"].to_list() == [None, None]
+
+    whole_float_cid = pl.DataFrame({"customer_id": pl.Series([13085.0, None, 14000.0], dtype=pl.Float64)})
+    cleaned_cid = clean_object_columns(whole_float_cid)
+    assert cleaned_cid["customer_id"].dtype == pl.Int64
+    assert cleaned_cid["customer_id"].to_list() == [13085, None, 14000]
+
+    int_cid = pl.DataFrame({"customer_id": pl.Series([13085, None, 14000], dtype=pl.Int64)})
+    cleaned_int_cid = clean_object_columns(int_cid)
+    assert cleaned_int_cid["customer_id"].dtype == pl.Int64
+    assert cleaned_int_cid["customer_id"].to_list() == [13085, None, 14000]
+
+
+@pytest.mark.parametrize(
+    "bad_customer_ids",
+    [
+        [13085.5, None],
+        [float("nan"), 13085.0],
+        [float("inf")],
+        [float("-inf")],
+    ],
+)
+def test_clean_object_columns_rejects_fractional_or_non_finite_float_customer_ids(bad_customer_ids: list):
+    df = pl.DataFrame({"customer_id": pl.Series(bad_customer_ids, dtype=pl.Float64)})
+    with pytest.raises(ValueError, match="non-finite or fractional float values"):
+        clean_object_columns(df)
+
+
+def test_clean_object_columns_rejects_boolean_and_int64_overflow_customer_ids():
+    bool_df = pl.DataFrame({"customer_id": pl.Series([True, False], dtype=pl.Boolean)})
+    with pytest.raises(TypeError, match='Column "customer_id" cannot have Boolean dtype'):
+        clean_object_columns(bool_df)
+
+    for overflow_val in (1e30, -1e30, float(1 << 63)):
+        overflow_df = pl.DataFrame({"customer_id": pl.Series([overflow_val], dtype=pl.Float64)})
+        with pytest.raises(ValueError, match="outside the Int64 range"):
+            clean_object_columns(overflow_df)
 
 
 def test_clean_object_columns_raises_on_invalid_date_format():

@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from dagster import AssetExecutionContext, MetadataValue, asset, Definitions
+from dagster import AssetExecutionContext, MetadataValue, asset
 import polars as pl
 
 from retail_ranker.data import main as run_data_pipeline
@@ -43,6 +43,7 @@ from retail_ranker.features import (
     DEFAULT_MAX_HISTORY_LEN,
     MAPPINGS_ARTIFACT_FILENAME,
     POPULARITY_ARTIFACT_FILENAME,
+    _save_serving_artifacts,
     main as run_feature_pipeline,
 )
 from retail_ranker.models import (
@@ -119,9 +120,9 @@ def ranking_features(
 ) -> dict[str, Any]:
     """Build train/test ranking datasets, popularity baseline, and ID mappings.
 
-    Also persists serving feature artifacts (``popularity.parquet``,
-    ``mappings.json``, and ``customer_histories.parquet``) to
-    ``DEFAULT_ARTIFACTS_DIR``.
+    Returns all feature tables through Dagster's IO manager without writing to
+    ``DEFAULT_ARTIFACTS_DIR`` so a downstream training failure cannot leave
+    partially updated serving artifacts on disk.
 
     Args:
         context: Dagster execution context used to attach materialization metadata.
@@ -133,7 +134,7 @@ def ranking_features(
     """
     feature_outputs = run_feature_pipeline(
         df=cleaned_transactions,
-        artifacts_dir=DEFAULT_ARTIFACTS_DIR,
+        artifacts_dir=None,
     )
     mappings = feature_outputs["mappings"]
     context.add_output_metadata(
@@ -182,6 +183,13 @@ def trained_ranker(
         train_ranking_df=ranking_features["train_ranking"], config=config, **training_params
     )
     model_path = save_model_artifact(model, Path(DEFAULT_ARTIFACTS_DIR) / MODEL_ARTIFACT_FILENAME)
+    # Persist serving feature artifacts alongside the new checkpoint only after training succeeds.
+    _save_serving_artifacts(
+        model_path.parent,
+        ranking_features["popularity"],
+        ranking_features["mappings"],
+        ranking_features["customer_histories"],
+    )
     train_losses = training_history["train_loss"]
 
     context.add_output_metadata(
@@ -267,13 +275,3 @@ def evaluation_metrics(
         "metrics_path": str(metrics_path),
         "mlflow_run_id": mlflow_run_id,
     }
-
-
-defs = Definitions(
-    assets=[
-        cleaned_transactions,
-        ranking_features,
-        trained_ranker,
-        evaluation_metrics,
-    ],
-)

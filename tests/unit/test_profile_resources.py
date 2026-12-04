@@ -143,8 +143,9 @@ def test_profile_offline_command_collects_samples_and_kernel_rusage(monkeypatch:
     with pytest.raises(ValueError, match="must not be empty"):
         profile_offline_command([])
 
-    with pytest.raises(ValueError, match="must be positive"):
-        profile_offline_command(["echo", "hi"], interval_seconds=0.0)
+    for bad_interval in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="must be positive"):
+            profile_offline_command(["echo", "hi"], interval_seconds=bad_interval)  # type: ignore[arg-type]
 
     poll_states = iter([None, None, 0])
 
@@ -307,6 +308,17 @@ def test_prometheus_queries_and_serving_stack_snapshots(monkeypatch: pytest.Monk
         cpu_cores_1m=None,
     )
 
+    for non_finite_str in ("NaN", "+Inf", "-Inf"):
+        monkeypatch.setattr(
+            "scripts.profile_resources.httpx.get",
+            lambda *_a, val=non_finite_str, **_kw: FakeResponse({"data": {"result": [{"value": [1, val]}]}}),
+        )
+        with pytest.raises(ValueError, match="non-finite scalar value"):
+            query_prometheus_scalar("http://localhost:9090", "up")
+        non_finite_stats = collect_prometheus_stats("http://localhost:9090")
+        assert non_finite_stats.available is False
+        assert non_finite_stats.error is not None and "non-finite" in non_finite_stats.error
+
     def _raise_http(*_a, **_kw):
         raise httpx.ConnectError("connection refused")
 
@@ -315,10 +327,12 @@ def test_prometheus_queries_and_serving_stack_snapshots(monkeypatch: pytest.Monk
     assert failed.available is False
     assert failed.error == "connection refused"
 
-    with pytest.raises(ValueError, match="at least 1"):
-        profile_serving_stack(samples=0)
-    with pytest.raises(ValueError, match="must be positive"):
-        profile_serving_stack(samples=1, interval_seconds=0.0)
+    for bad_samples in (0, -2, True, False, 1.5):
+        with pytest.raises(ValueError, match="at least 1"):
+            profile_serving_stack(samples=bad_samples)  # type: ignore[arg-type]
+    for bad_interval in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="must be positive"):
+            profile_serving_stack(samples=1, interval_seconds=bad_interval)  # type: ignore[arg-type]
 
     sleep_calls: list[float] = []
     monkeypatch.setattr("scripts.profile_resources.collect_docker_stats", lambda: ((), None))
@@ -394,3 +408,18 @@ def test_formatting_helpers_and_cli_main(monkeypatch: pytest.MonkeyPatch, capsys
     )
     assert main(["serving", "--prometheus-url", "http://localhost:9090", "--samples", "1"]) == 0
     assert "Serving Snapshot" in capsys.readouterr().out
+
+
+def test_cli_main_reports_validation_and_os_errors_cleanly(monkeypatch: pytest.MonkeyPatch, capsys):
+    assert main(["offline", "--interval", "nan", "--", "echo", "hi"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert main(["serving", "--samples", "0"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    def _raise_os_error(_cmd: list[str], interval_seconds: float):
+        raise FileNotFoundError("no such binary")
+
+    monkeypatch.setattr("scripts.profile_resources.profile_offline_command", _raise_os_error)
+    assert main(["offline", "--", "nonexistent-bin"]) == 1
+    assert "Error: no such binary" in capsys.readouterr().err

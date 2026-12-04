@@ -8,6 +8,7 @@ remains fast and self-contained when containers are not running.
 """
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ from retail_ranker.features import (
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     MAPPINGS_ARTIFACT_FILENAME,
 )
+from scripts.profile_resources import collect_prometheus_stats
 
 pytestmark = pytest.mark.live
 
@@ -209,3 +211,79 @@ def test_live_grafana_provisions_prometheus_datasource_and_dashboard():
         assert dash_resp.status_code == 200, dash_resp.text
         panels = dash_resp.json()["dashboard"]["panels"]
         assert len(panels) == 6
+
+
+def test_live_grafana_dashboard_promql_queries_and_profile_resources():
+    returning_cid, country, candidates = _load_dynamic_sample_context()
+    dashboard_path = REPO_ROOT / "infra" / "grafana" / "dashboards" / "retail_ranker.json"
+    dashboard = json.loads(dashboard_path.read_text(encoding="utf-8"))
+    panel_queries = [
+        (panel["id"], panel["title"], target["expr"]) for panel in dashboard["panels"] for target in panel["targets"]
+    ]
+    assert len(dashboard["panels"]) == 6
+    assert len(panel_queries) == 7
+
+    # Continuously send returning and cold-start traffic across scrape intervals so rate()
+    # and histogram_quantile() queries observe strictly positive deltas (avoiding 0/0 NaN).
+    deadline = time.monotonic() + 30.0
+    last_unready: list[str] = []
+    with httpx.Client(base_url=API_BASE_URL, timeout=5.0) as api_client:
+        while time.monotonic() < deadline:
+            assert (
+                api_client.post(
+                    "/v1/rank",
+                    json={
+                        "customer_id": returning_cid,
+                        "country": country,
+                        "month": 11,
+                        "candidate_stock_codes": candidates,
+                    },
+                ).status_code
+                == 200
+            )
+            assert (
+                api_client.post(
+                    "/v1/rank",
+                    json={"country": country, "candidate_stock_codes": candidates},
+                ).status_code
+                == 200
+            )
+
+            last_unready = []
+            for panel_id, title, expr in panel_queries:
+                resp = httpx.get(
+                    f"{PROMETHEUS_URL}/api/v1/query",
+                    params={"query": expr},
+                    timeout=3.0,
+                )
+                assert resp.status_code == 200, f"Panel {panel_id} ({title}) HTTP {resp.status_code}: {resp.text}"
+                payload = resp.json()
+                assert payload["status"] == "success", f"Panel {panel_id} ({title}) PromQL error: {payload}"
+                results = payload["data"]["result"]
+                if not results:
+                    last_unready.append(f"Panel {panel_id} ({title}) empty: {expr}")
+                    continue
+
+                non_finite = [s["value"] for s in results if not math.isfinite(float(s["value"][1]))]
+                if non_finite:
+                    last_unready.append(f"Panel {panel_id} ({title}) non-finite {non_finite}: {expr}")
+                    continue
+
+                if panel_id == 4:
+                    models_seen = {sample.get("metric", {}).get("model_used") for sample in results}
+                    if not {"dcn", "popularity"}.issubset(models_seen):
+                        last_unready.append(
+                            f"Panel {panel_id} ({title}) missing model_used series (got {sorted(models_seen)}): {expr}"
+                        )
+
+            if not last_unready:
+                break
+            time.sleep(2.0)
+
+    assert not last_unready, f"Dashboard PromQL queries not ready before deadline: {last_unready}"
+
+    stats = collect_prometheus_stats(PROMETHEUS_URL)
+    assert stats.available is True
+    assert stats.error is None
+    assert stats.rss_mib is not None and stats.rss_mib > 0.0
+    assert stats.cpu_cores_1m is not None and stats.cpu_cores_1m >= 0.0

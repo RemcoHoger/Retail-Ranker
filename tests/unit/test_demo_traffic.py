@@ -131,8 +131,9 @@ def test_load_demo_catalog_loads_weighted_customers_countries_and_items(tmp_path
 
 
 def test_load_demo_catalog_rejects_invalid_and_incomplete_artifacts(tmp_path: Path):
-    with pytest.raises(ValueError, match="models_dir must not be empty"):
-        load_demo_catalog("   ")
+    for blank_dir in ("", "   ", Path("   ")):
+        with pytest.raises(ValueError, match="models_dir must not be empty"):
+            load_demo_catalog(blank_dir)
 
     missing_dir = tmp_path / "missing"
     missing_dir.mkdir()
@@ -163,6 +164,109 @@ def test_load_demo_catalog_rejects_invalid_and_incomplete_artifacts(tmp_path: Pa
     no_returning_dir = _write_test_artifacts(tmp_path / "no_returning", histories=[(1001, [0, 0])])
     with pytest.raises(ValueError, match="No returning customers"):
         load_demo_catalog(no_returning_dir)
+
+    # Malformed mappings.json (non-dict or missing keys).
+    for idx, bad_mappings_payload in enumerate(
+        (["not-a-dict"], {"item_to_idx": {"A": 1}}, {"item_to_idx": [], "country_to_idx": {}})
+    ):
+        bad_map_dir = _write_test_artifacts(tmp_path / f"bad_map_{idx}")
+        (bad_map_dir / MAPPINGS_ARTIFACT_FILENAME).write_text(json.dumps(bad_mappings_payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="Malformed mappings artifact"):
+            load_demo_catalog(bad_map_dir)
+
+    # Missing required columns in customer_histories.parquet.
+    bad_hist_cols_dir = _write_test_artifacts(tmp_path / "bad_hist_cols")
+    pl.DataFrame({"customer_id": [1]}).write_parquet(bad_hist_cols_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+    with pytest.raises(ValueError, match="Malformed customer histories artifact"):
+        load_demo_catalog(bad_hist_cols_dir)
+
+    # Null customer_id on a returning row in customer_histories.parquet.
+    null_cid_dir = _write_test_artifacts(tmp_path / "null_cid")
+    pl.DataFrame(
+        {
+            "customer_id": pl.Series([None], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[1, 2]], dtype=pl.List(pl.Int64)),
+        }
+    ).write_parquet(null_cid_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+    with pytest.raises(ValueError, match="Null customer_id found"):
+        load_demo_catalog(null_cid_dir)
+
+    # Missing required columns in popularity.parquet.
+    bad_pop_cols_dir = _write_test_artifacts(tmp_path / "bad_pop_cols")
+    pl.DataFrame({"country": [GLOBAL_COUNTRY_KEY]}).write_parquet(bad_pop_cols_dir / POPULARITY_ARTIFACT_FILENAME)
+    with pytest.raises(ValueError, match="Malformed popularity artifact"):
+        load_demo_catalog(bad_pop_cols_dir)
+
+    # Corrupt Parquet bytes in customer_histories.parquet and popularity.parquet.
+    corrupt_hist_dir = _write_test_artifacts(tmp_path / "corrupt_hist")
+    (corrupt_hist_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME).write_bytes(b"not-parquet")
+    with pytest.raises(ValueError, match="Corrupt customer histories artifact"):
+        load_demo_catalog(corrupt_hist_dir)
+
+    corrupt_pop_dir = _write_test_artifacts(tmp_path / "corrupt_pop")
+    (corrupt_pop_dir / POPULARITY_ARTIFACT_FILENAME).write_bytes(b"not-parquet")
+    with pytest.raises(ValueError, match="Corrupt popularity artifact"):
+        load_demo_catalog(corrupt_pop_dir)
+
+    # Non-integer customer_id dtypes (bool/float/str) in customer_histories.parquet.
+    for idx, bad_cid_series in enumerate(
+        (
+            pl.Series("customer_id", [True], dtype=pl.Boolean),
+            pl.Series("customer_id", [100.0], dtype=pl.Float64),
+            pl.Series("customer_id", ["100"], dtype=pl.Utf8),
+        )
+    ):
+        bad_cid_dir = _write_test_artifacts(tmp_path / f"bad_cid_dtype_{idx}")
+        pl.DataFrame(
+            {
+                "customer_id": bad_cid_series,
+                "history_item_indices": pl.Series([[1]], dtype=pl.List(pl.Int64)),
+            }
+        ).write_parquet(bad_cid_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+        with pytest.raises(ValueError, match="customer_id must be integer"):
+            load_demo_catalog(bad_cid_dir)
+
+    # Non-List-of-integer history_item_indices dtypes in customer_histories.parquet.
+    for idx, bad_hist_series in enumerate(
+        (
+            pl.Series("history_item_indices", [1], dtype=pl.Int64),
+            pl.Series("history_item_indices", [[True]], dtype=pl.List(pl.Boolean)),
+            pl.Series("history_item_indices", [["1"]], dtype=pl.List(pl.Utf8)),
+        )
+    ):
+        bad_hist_dir = _write_test_artifacts(tmp_path / f"bad_hist_dtype_{idx}")
+        pl.DataFrame(
+            {
+                "customer_id": pl.Series([1], dtype=pl.Int64),
+                "history_item_indices": bad_hist_series,
+            }
+        ).write_parquet(bad_hist_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+        with pytest.raises(ValueError, match="history_item_indices must be List of integer"):
+            load_demo_catalog(bad_hist_dir)
+
+    # Non-numeric, null, or non-finite popularity_score in popularity.parquet.
+    non_numeric_pop_dir = _write_test_artifacts(tmp_path / "non_numeric_pop")
+    pl.DataFrame(
+        {
+            "country": [GLOBAL_COUNTRY_KEY],
+            "stock_code": ["SKU_1"],
+            "popularity_score": ["high"],
+        }
+    ).write_parquet(non_numeric_pop_dir / POPULARITY_ARTIFACT_FILENAME)
+    with pytest.raises(ValueError, match="popularity_score must be numeric"):
+        load_demo_catalog(non_numeric_pop_dir)
+
+    for idx, bad_score in enumerate((None, float("nan"), float("inf"), float("-inf"))):
+        bad_pop_val_dir = _write_test_artifacts(tmp_path / f"bad_pop_val_{idx}")
+        pl.DataFrame(
+            {
+                "country": [GLOBAL_COUNTRY_KEY],
+                "stock_code": ["SKU_1"],
+                "popularity_score": pl.Series([bad_score], dtype=pl.Float64),
+            }
+        ).write_parquet(bad_pop_val_dir / POPULARITY_ARTIFACT_FILENAME)
+        with pytest.raises(ValueError, match="non-finite or null popularity_score"):
+            load_demo_catalog(bad_pop_val_dir)
 
 
 def test_sample_weighted_without_replacement_handles_full_normal_and_skewed_draws():
@@ -368,6 +472,10 @@ def test_run_demo_traffic_handles_http_failures_and_zero_successes():
         call_count += 1
         if call_count == 1:
             return httpx.Response(500, json={"detail": "error"})
+        if call_count == 2:
+            return httpx.Response(200, content=b"<html>not json</html>")
+        if call_count == 3:
+            return httpx.Response(200, json=["not", "a", "dict"])
         raise httpx.ConnectError("transient failure", request=request)
 
     clock = _FakeClock(initial=0.0, step_on_call=0.05)
@@ -375,7 +483,7 @@ def test_run_demo_traffic_handles_http_failures_and_zero_successes():
 
     summary = run_demo_traffic(
         catalog=catalog,
-        duration_seconds=1.0,
+        duration_seconds=2.0,
         requests_per_second=2.0,
         seed=1,
         client=client,
@@ -383,9 +491,9 @@ def test_run_demo_traffic_handles_http_failures_and_zero_successes():
         sleep_fn=clock.sleep,
     )
 
-    assert summary.total_requests == 2
+    assert summary.total_requests == 4
     assert summary.succeeded_requests == 0
-    assert summary.failed_requests == 2
+    assert summary.failed_requests == 4
     assert summary.mean_latency_ms == 0.0
     assert summary.p95_latency_ms == 0.0
 
@@ -590,3 +698,15 @@ def test_main_runs_normal_and_alert_modes_and_reports_errors(tmp_path: Path, mon
     error_captured = capsys.readouterr()
     assert error_exit_code == 1
     assert "Error:" in error_captured.err
+
+    blank_exit_code = main(["--models-dir", ""])
+    blank_captured = capsys.readouterr()
+    assert blank_exit_code == 1
+    assert "models_dir must not be empty" in blank_captured.err
+
+    corrupt_cli_dir = _write_test_artifacts(tmp_path / "corrupt_cli_models")
+    (corrupt_cli_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME).write_bytes(b"corrupt")
+    corrupt_exit_code = main(["--models-dir", str(corrupt_cli_dir)])
+    corrupt_captured = capsys.readouterr()
+    assert corrupt_exit_code == 1
+    assert "Corrupt customer histories artifact" in corrupt_captured.err

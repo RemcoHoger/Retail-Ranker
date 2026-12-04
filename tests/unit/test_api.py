@@ -143,6 +143,9 @@ def test_rank_request_validates_normalizes_and_rejects_invalid_inputs():
     assert blank_country_req.month is None
     assert blank_country_req.strategy == "auto"
 
+    explicit_none_country_req = RankRequest(candidate_stock_codes=["SKU_A"], country=None)
+    assert explicit_none_country_req.country is None
+
     for bad_kwargs in (
         {"candidate_stock_codes": []},
         {"candidate_stock_codes": ["   "]},
@@ -237,6 +240,43 @@ def test_load_serving_bundle_and_history_store_validation(tmp_path: Path):
     with pytest.raises(ValueError, match="null customer_id"):
         CustomerHistoryStore.from_parquet(null_cid_path, max_item_idx=3)
 
+    # Non-integer customer_id dtypes (bool/float/str) are rejected.
+    for idx, bad_cid_series in enumerate(
+        (
+            pl.Series("customer_id", [True], dtype=pl.Boolean),
+            pl.Series("customer_id", [100.5], dtype=pl.Float64),
+            pl.Series("customer_id", ["100"], dtype=pl.Utf8),
+        )
+    ):
+        bad_cid_path = tmp_path / f"bad_cid_dtype_{idx}.parquet"
+        pl.DataFrame(
+            {
+                "customer_id": bad_cid_series,
+                "history_item_indices": pl.Series([[1]], dtype=pl.List(pl.Int64)),
+            }
+        ).write_parquet(bad_cid_path)
+        with pytest.raises(TypeError, match='Column "customer_id" must have an integer dtype'):
+            CustomerHistoryStore.from_parquet(bad_cid_path, max_item_idx=3)
+
+    # Non-List-of-integer history_item_indices dtypes are rejected.
+    for idx, bad_hist_series in enumerate(
+        (
+            pl.Series("history_item_indices", [[True]], dtype=pl.List(pl.Boolean)),
+            pl.Series("history_item_indices", [[1.5]], dtype=pl.List(pl.Float64)),
+            pl.Series("history_item_indices", [["1"]], dtype=pl.List(pl.Utf8)),
+            pl.Series("history_item_indices", [1], dtype=pl.Int64),
+        )
+    ):
+        bad_hist_path = tmp_path / f"bad_hist_dtype_{idx}.parquet"
+        pl.DataFrame(
+            {
+                "customer_id": pl.Series([1], dtype=pl.Int64),
+                "history_item_indices": bad_hist_series,
+            }
+        ).write_parquet(bad_hist_path)
+        with pytest.raises(TypeError, match='Column "history_item_indices" must have a List of integer dtype'):
+            CustomerHistoryStore.from_parquet(bad_hist_path, max_item_idx=3)
+
 
 # ---------------------------------------------------------------------------
 # Pure Python ranking, cold-start routing & edge cases
@@ -305,6 +345,27 @@ def test_rank_candidates_routing_cold_start_oov_and_top_k(tmp_path: Path):
     assert forced_pop.model_used == "popularity"
     assert forced_pop.is_cold_start is False
     assert forced_pop.ranked_items == [("SKU_B", 1.0), ("SKU_A", 0.5)]
+
+
+def test_rank_candidates_truncates_history_longer_than_max_history_len(tmp_path: Path):
+    bundle_dir = _write_serving_bundle(tmp_path / "truncation_bundle")
+    pl.DataFrame(
+        {
+            "customer_id": pl.Series([300, 301], dtype=pl.Int64),
+            # Customer 300 has 4 items whose most-recent tail of length 2 matches customer 301 ([3, 2]).
+            "history_item_indices": pl.Series([[1, 1, 3, 2], [3, 2]], dtype=pl.List(pl.Int64)),
+        }
+    ).write_parquet(bundle_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME)
+
+    bundle = load_serving_bundle(bundle_dir, max_history_len=2)
+    res_long = rank_candidates(bundle, ["SKU_A", "SKU_B", "SKU_C"], customer_id=300, country="United Kingdom", month=6)
+    res_tail = rank_candidates(bundle, ["SKU_A", "SKU_B", "SKU_C"], customer_id=301, country="United Kingdom", month=6)
+
+    assert res_long.model_used == "dcn"
+    assert res_tail.model_used == "dcn"
+    assert [code for code, _ in res_long.ranked_items] == [code for code, _ in res_tail.ranked_items]
+    for (_, s_long), (_, s_tail) in zip(res_long.ranked_items, res_tail.ranked_items, strict=True):
+        assert s_long == pytest.approx(s_tail, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

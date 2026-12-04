@@ -233,6 +233,14 @@ def _sample_weighted_without_replacement(
     return list(selected.keys())
 
 
+def _read_parquet_artifact(path: Path, artifact_name: str) -> pl.DataFrame:
+    """Read a serving Parquet artifact, converting Polars read errors to ``ValueError``."""
+    try:
+        return pl.read_parquet(path)
+    except pl.exceptions.PolarsError as exc:
+        raise ValueError(f"Corrupt {artifact_name} artifact {path}: {exc}") from exc
+
+
 def load_demo_catalog(models_dir: str | Path = DEFAULT_MODELS_DIR) -> DemoCatalog:
     """Load weighted customer IDs, countries, and stock codes from ``models_dir``.
 
@@ -244,10 +252,11 @@ def load_demo_catalog(models_dir: str | Path = DEFAULT_MODELS_DIR) -> DemoCatalo
         Populated ``DemoCatalog`` with Online Retail II aligned sampling weights.
 
     Raises:
-        ValueError: If ``models_dir`` is blank or any required catalog slice is empty.
+        ValueError: If ``models_dir`` is blank, any artifact is corrupt or has
+            invalid schema/dtypes/non-finite weights, or any required slice is empty.
         FileNotFoundError: If any required serving artifact is missing.
     """
-    if isinstance(models_dir, str) and not models_dir.strip():
+    if not isinstance(models_dir, (str, Path)) or not str(models_dir).strip():
         raise ValueError("models_dir must not be empty.")
 
     resolved_dir = Path(models_dir)
@@ -263,13 +272,40 @@ def load_demo_catalog(models_dir: str | Path = DEFAULT_MODELS_DIR) -> DemoCatalo
         raise FileNotFoundError(f"Missing popularity artifact: {popularity_path}")
 
     mappings = json.loads(mappings_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(mappings, dict)
+        or not isinstance(mappings.get("item_to_idx"), dict)
+        or not isinstance(mappings.get("country_to_idx"), dict)
+    ):
+        raise ValueError(
+            f'Malformed mappings artifact {mappings_path}: expected "item_to_idx" and "country_to_idx" dicts'
+        )
     stock_codes = tuple(str(code) for code in mappings["item_to_idx"].keys())
     countries = tuple(str(country) for country in mappings["country_to_idx"].keys())
 
-    histories_df = pl.read_parquet(histories_path)
+    histories_df = _read_parquet_artifact(histories_path, "customer histories")
+    missing_hist_cols = {"customer_id", "history_item_indices"} - set(histories_df.columns)
+    if missing_hist_cols:
+        raise ValueError(
+            f"Malformed customer histories artifact {histories_path}: missing columns {sorted(missing_hist_cols)}"
+        )
+    cid_dtype = histories_df.schema["customer_id"]
+    if not cid_dtype.is_integer():
+        raise ValueError(
+            f"Malformed customer histories artifact {histories_path}: customer_id must be integer, got {cid_dtype}"
+        )
+    history_dtype = histories_df.schema["history_item_indices"]
+    if not isinstance(history_dtype, pl.List) or not history_dtype.inner.is_integer():
+        raise ValueError(
+            f"Malformed customer histories artifact {histories_path}: "
+            f"history_item_indices must be List of integer, got {history_dtype}"
+        )
+
     returning_df = histories_df.with_columns(
         pl.col("history_item_indices").list.eval(pl.element() > 0).list.sum().alias("_positive_count")
     ).filter(pl.col("_positive_count") > 0)
+    if returning_df.get_column("customer_id").null_count() > 0:
+        raise ValueError(f"Null customer_id found in {histories_path}")
     customer_ids = tuple(int(cid) for cid in returning_df.get_column("customer_id").to_list())
     customer_weights = tuple(float(cnt) for cnt in returning_df.get_column("_positive_count").to_list())
 
@@ -280,16 +316,29 @@ def load_demo_catalog(models_dir: str | Path = DEFAULT_MODELS_DIR) -> DemoCatalo
     if not customer_ids:
         raise ValueError(f"No returning customers with positive history found in {histories_path}")
 
-    popularity_df = pl.read_parquet(popularity_path)
-    global_pop = popularity_df.filter(pl.col("country") == GLOBAL_COUNTRY_KEY)
-    pop_scores = dict(
-        zip(
-            global_pop.get_column("stock_code").to_list(),
-            global_pop.get_column("popularity_score").to_list(),
-            strict=True,
+    popularity_df = _read_parquet_artifact(popularity_path, "popularity")
+    missing_pop_cols = {"country", "stock_code", "popularity_score"} - set(popularity_df.columns)
+    if missing_pop_cols:
+        raise ValueError(f"Malformed popularity artifact {popularity_path}: missing columns {sorted(missing_pop_cols)}")
+    pop_score_dtype = popularity_df.schema["popularity_score"]
+    if not pop_score_dtype.is_numeric():
+        raise ValueError(
+            f"Malformed popularity artifact {popularity_path}: popularity_score must be numeric, got {pop_score_dtype}"
         )
-    )
-    item_weights = tuple(max(MIN_ITEM_WEIGHT, float(pop_scores.get(code, MIN_ITEM_WEIGHT))) for code in stock_codes)
+
+    global_pop = popularity_df.filter(pl.col("country") == GLOBAL_COUNTRY_KEY)
+    pop_scores: dict[str, float] = {}
+    for code, raw_score in zip(
+        global_pop.get_column("stock_code").to_list(),
+        global_pop.get_column("popularity_score").to_list(),
+        strict=True,
+    ):
+        if raw_score is None or not math.isfinite(float(raw_score)):
+            raise ValueError(
+                f"Malformed popularity artifact {popularity_path}: non-finite or null popularity_score ({raw_score!r})"
+            )
+        pop_scores[code] = float(raw_score)
+    item_weights = tuple(max(MIN_ITEM_WEIGHT, pop_scores.get(code, MIN_ITEM_WEIGHT)) for code in stock_codes)
     country_weights = _compute_country_weights(countries)
 
     return DemoCatalog(
@@ -490,13 +539,20 @@ def run_demo_traffic(
                     response = active_client.post(RANK_ENDPOINT, json=payload)
                     req_elapsed_ms = (clock() - req_start) * MILLISECONDS_PER_SECOND
                     if response.status_code == HTTP_OK:
-                        succeeded_requests += 1
-                        body = response.json()
-                        if body.get("model_used") == MODEL_DCN:
-                            dcn_requests += 1
+                        try:
+                            body = response.json()
+                        except ValueError:
+                            failed_requests += 1
                         else:
-                            popularity_requests += 1
-                        latencies_ms.append(req_elapsed_ms)
+                            if not isinstance(body, dict):
+                                failed_requests += 1
+                            else:
+                                succeeded_requests += 1
+                                if body.get("model_used") == MODEL_DCN:
+                                    dcn_requests += 1
+                                else:
+                                    popularity_requests += 1
+                                latencies_ms.append(req_elapsed_ms)
                     else:
                         failed_requests += 1
                 except httpx.HTTPError:
@@ -582,8 +638,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--models-dir",
-        type=Path,
-        default=DEFAULT_MODELS_DIR,
+        type=str,
+        default=str(DEFAULT_MODELS_DIR),
         help=f"Directory containing serving artifacts (default: {DEFAULT_MODELS_DIR}).",
     )
     parser.add_argument(

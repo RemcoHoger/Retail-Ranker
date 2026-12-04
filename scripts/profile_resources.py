@@ -24,6 +24,7 @@ Dependencies:
 import argparse
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import resource
@@ -195,6 +196,17 @@ def sample_process_tree(
     return total_rss_bytes / BYTES_PER_MIB, total_cpu_percent, len(active_pids)
 
 
+def _validate_positive_interval(interval_seconds: float) -> None:
+    """Ensure a polling interval is a finite real number strictly greater than zero."""
+    if (
+        isinstance(interval_seconds, bool)
+        or not isinstance(interval_seconds, (int, float))
+        or not math.isfinite(interval_seconds)
+        or interval_seconds <= 0
+    ):
+        raise ValueError("interval_seconds must be positive and finite.")
+
+
 def profile_offline_command(
     command: list[str],
     interval_seconds: float = DEFAULT_OFFLINE_INTERVAL_SECONDS,
@@ -209,12 +221,12 @@ def profile_offline_command(
         Aggregated peak, average, and kernel ``getrusage`` metrics for the run.
 
     Raises:
-        ValueError: If ``command`` is empty or ``interval_seconds`` is not positive.
+        ValueError: If ``command`` is empty or ``interval_seconds`` is not
+            a positive finite number.
     """
     if not command:
         raise ValueError("command must not be empty.")
-    if interval_seconds <= 0:
-        raise ValueError("interval_seconds must be positive.")
+    _validate_positive_interval(interval_seconds)
 
     usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
@@ -322,7 +334,10 @@ def query_prometheus_scalar(prometheus_url: str, promql: str) -> float | None:
         promql: PromQL query string.
 
     Returns:
-        Parsed float value, or ``None`` if the instant vector result is empty.
+        Parsed finite float value, or ``None`` if the instant vector result is empty.
+
+    Raises:
+        ValueError: If Prometheus returns a non-numeric or non-finite scalar string.
     """
     response = httpx.get(
         f"{prometheus_url.rstrip('/')}/api/v1/query",
@@ -333,7 +348,11 @@ def query_prometheus_scalar(prometheus_url: str, promql: str) -> float | None:
     results = response.json()["data"]["result"]
     if not results:
         return None
-    return float(results[0]["value"][1])
+    raw_value = results[0]["value"][1]
+    parsed_value = float(raw_value)
+    if not math.isfinite(parsed_value):
+        raise ValueError(f"Prometheus returned non-finite scalar value: {raw_value!r}")
+    return parsed_value
 
 
 def collect_prometheus_stats(prometheus_url: str = DEFAULT_PROMETHEUS_URL) -> PrometheusStats:
@@ -371,12 +390,12 @@ def profile_serving_stack(
         List of captured ``ServingSnapshot`` objects.
 
     Raises:
-        ValueError: If ``samples < 1`` or ``interval_seconds <= 0``.
+        ValueError: If ``samples`` is not an integer >= 1 or
+            ``interval_seconds`` is not a positive finite number.
     """
-    if samples < 1:
-        raise ValueError("samples must be at least 1.")
-    if interval_seconds <= 0:
-        raise ValueError("interval_seconds must be positive.")
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+        raise ValueError("samples must be an integer at least 1.")
+    _validate_positive_interval(interval_seconds)
 
     start = time.monotonic()
     snapshots: list[ServingSnapshot] = []
@@ -492,17 +511,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.mode == "offline":
-        command = resolve_offline_command(target=args.target, custom_command=args.command)
-        result = profile_offline_command(command, interval_seconds=args.interval)
-        print(format_offline_summary(result))
-        return result.exit_code
+    try:
+        if args.mode == "offline":
+            command = resolve_offline_command(target=args.target, custom_command=args.command)
+            result = profile_offline_command(command, interval_seconds=args.interval)
+            print(format_offline_summary(result))
+            return result.exit_code
 
-    snapshots = profile_serving_stack(
-        prometheus_url=args.prometheus_url,
-        samples=args.samples,
-        interval_seconds=args.interval,
-    )
+        snapshots = profile_serving_stack(
+            prometheus_url=args.prometheus_url,
+            samples=args.samples,
+            interval_seconds=args.interval,
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     for snapshot in snapshots:
         print(format_serving_snapshot(snapshot))
     return 0

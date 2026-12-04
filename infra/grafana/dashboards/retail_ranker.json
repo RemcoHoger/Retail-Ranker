@@ -135,7 +135,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(predicted_score_sum[5m]) / rate(predicted_score_count[5m])",
+          "expr": "sum by (model_used) (rate(predicted_score_sum[5m])) / sum by (model_used) (rate(predicted_score_count[5m]))",
           "legendFormat": "{{model_used}}"
         }
       ],

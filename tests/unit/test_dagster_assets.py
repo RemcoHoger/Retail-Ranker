@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from dagster import AssetKey, build_asset_context, materialize
+from dagster import AssetKey, FilesystemIOManager, build_asset_context, materialize
 import polars as pl
 import pytest
 
 from infra.dagster import defs
+import infra.dagster.assets as dagster_assets
 from infra.dagster.assets import (
     cleaned_transactions,
     evaluation_metrics,
@@ -22,7 +23,7 @@ from retail_ranker.features import (
     POPULARITY_ARTIFACT_FILENAME,
 )
 from retail_ranker.models import DCNConfig
-from retail_ranker.training import DEFAULT_ARTIFACTS_DIR, DEFAULT_CONTEXT_DROPOUT
+from retail_ranker.training import DEFAULT_CONTEXT_DROPOUT
 
 
 def _make_fake_features() -> dict[str, object]:
@@ -68,6 +69,8 @@ def test_definitions_registers_expected_assets_and_dependencies() -> None:
     assert features_node.parent_keys == {AssetKey("cleaned_transactions")}
     assert trained_node.parent_keys == {AssetKey("ranking_features")}
     assert eval_node.parent_keys == {AssetKey("ranking_features"), AssetKey("trained_ranker")}
+    assert isinstance(defs.resources["io_manager"], FilesystemIOManager)
+    assert not hasattr(dagster_assets, "defs")
 
 
 def test_cleaned_transactions_asset_calls_data_pipeline_and_records_metadata() -> None:
@@ -100,7 +103,7 @@ def test_cleaned_transactions_handles_empty_dataframe() -> None:
 
 
 def test_ranking_features_asset_calls_feature_pipeline_and_records_metadata() -> None:
-    """Verify ``ranking_features`` passes cleaned data and artifacts dir to ``features.main``."""
+    """Verify ``ranking_features`` delegates to ``features.main`` without writing to ``models/``."""
     cleaned_df = pl.DataFrame({"invoice": ["100"], "stock_code": ["A1"]})
     fake_features = _make_fake_features()
     context = build_asset_context()
@@ -108,7 +111,7 @@ def test_ranking_features_asset_calls_feature_pipeline_and_records_metadata() ->
     with patch("infra.dagster.assets.run_feature_pipeline", return_value=fake_features) as mock_run:
         result = ranking_features(context, cleaned_df)
 
-    mock_run.assert_called_once_with(df=cleaned_df, artifacts_dir=DEFAULT_ARTIFACTS_DIR)
+    mock_run.assert_called_once_with(df=cleaned_df, artifacts_dir=None)
     assert result is fake_features
     metadata = context.get_output_metadata("result")
     assert metadata["train_rows"] == 2
@@ -147,6 +150,30 @@ def test_trained_ranker_asset_trains_saves_checkpoint_and_returns_summary(tmp_pa
     metadata = context.get_output_metadata("result")
     assert metadata["model_path"] == str(saved_model_path)
     assert metadata["final_train_loss"] == pytest.approx(0.4)
+    for filename in (
+        POPULARITY_ARTIFACT_FILENAME,
+        MAPPINGS_ARTIFACT_FILENAME,
+        CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
+    ):
+        assert (tmp_path / filename).is_file()
+
+
+def test_trained_ranker_does_not_overwrite_models_dir_on_training_failure(tmp_path: Path) -> None:
+    """Verify mid-training failures leave pre-existing serving artifacts untouched."""
+    fake_features = _make_fake_features()
+    sentinel_mappings = tmp_path / MAPPINGS_ARTIFACT_FILENAME
+    sentinel_mappings.write_text('{"sentinel": true}', encoding="utf-8")
+    context = build_asset_context()
+
+    with (
+        patch("infra.dagster.assets.DEFAULT_ARTIFACTS_DIR", tmp_path),
+        patch("infra.dagster.assets.train_dcn_model", side_effect=RuntimeError("boom")),
+    ):
+        with pytest.raises(RuntimeError, match="boom"):
+            trained_ranker(context, fake_features)
+
+    assert sentinel_mappings.read_text(encoding="utf-8") == '{"sentinel": true}'
+    assert not (tmp_path / POPULARITY_ARTIFACT_FILENAME).exists()
 
 
 def test_trained_ranker_handles_empty_training_loss_history(tmp_path: Path) -> None:

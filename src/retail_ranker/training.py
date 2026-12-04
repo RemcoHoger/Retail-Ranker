@@ -722,6 +722,7 @@ def main(
         num_countries=max(mappings["country_to_idx"].values(), default=0),
         history_aggregation=history_aggregation,
     )
+    validate_dcn_config(config)
     training_params = {
         "epochs": epochs,
         "batch_size": batch_size,

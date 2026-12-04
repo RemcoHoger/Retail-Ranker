@@ -61,7 +61,7 @@ def generate_synthetic_serving_bundle(
         ValueError: If ``output_dir`` is blank or points to an existing non-directory,
             or if ``seed`` is not a non-negative integer.
     """
-    if isinstance(output_dir, str) and not output_dir.strip():
+    if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
         raise ValueError("output_dir must not be empty.")
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a non-negative integer.")
@@ -114,8 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Generate a synthetic serving bundle for container and CI tests.")
     parser.add_argument(
         "--output-dir",
-        type=Path,
-        default=DEFAULT_OUTPUT_DIR,
+        type=str,
+        default=str(DEFAULT_OUTPUT_DIR),
         help=f"Directory in which to write serving artifacts (default: {DEFAULT_OUTPUT_DIR}).",
     )
     parser.add_argument(

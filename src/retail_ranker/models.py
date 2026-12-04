@@ -159,6 +159,10 @@ def validate_tensor_index_bounds(
 ) -> None:
     """Ensure integer index tensors fit within the DCNConfig embedding tables.
 
+    Empty tensors are vacuously valid and skipped without raising reduction
+    errors. Non-empty tensors must have all entries within
+    ``[PAD_UNK_IDX, max_allowed]``.
+
     Args:
         candidate_tensor: Long tensor of candidate item indices.
         history_tensor: 2D Long tensor of padded historical item indices.
@@ -167,25 +171,23 @@ def validate_tensor_index_bounds(
         context: Short operation name included in error messages.
 
     Raises:
-        ValueError: If any item or country index exceeds config's vocab bounds.
+        ValueError: If any item or country index is negative or exceeds
+            config's vocab bounds.
     """
-    max_candidate = int(candidate_tensor.max().item())
-    if max_candidate > config.num_items:
-        raise ValueError(
-            f"candidate_item_idx ({max_candidate}) exceeds config.num_items ({config.num_items}) for {context}"
-        )
-
-    max_history = int(history_tensor.max().item())
-    if max_history > config.num_items:
-        raise ValueError(
-            f"history_item_indices value ({max_history}) exceeds config.num_items ({config.num_items}) for {context}"
-        )
-
-    max_country = int(country_tensor.max().item())
-    if max_country > config.num_countries:
-        raise ValueError(
-            f"country_idx ({max_country}) exceeds config.num_countries ({config.num_countries}) for {context}"
-        )
+    tensor_bounds = (
+        ("candidate_item_idx", candidate_tensor, config.num_items, "config.num_items"),
+        ("history_item_indices value", history_tensor, config.num_items, "config.num_items"),
+        ("country_idx", country_tensor, config.num_countries, "config.num_countries"),
+    )
+    for field_name, tensor, max_allowed, bound_name in tensor_bounds:
+        if tensor.numel() == 0:
+            continue
+        min_val = int(tensor.min().item())
+        if min_val < PAD_UNK_IDX:
+            raise ValueError(f"{field_name} ({min_val}) must be >= {PAD_UNK_IDX} for {context}")
+        max_val = int(tensor.max().item())
+        if max_val > max_allowed:
+            raise ValueError(f"{field_name} ({max_val}) exceeds {bound_name} ({max_allowed}) for {context}")
 
 
 def series_to_tensor(series: pl.Series, np_dtype: np.dtype, torch_dtype: torch.dtype) -> torch.Tensor:

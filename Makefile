@@ -10,15 +10,15 @@ format:
 serve:
 	uvicorn retail_ranker.api.app:create_app --factory --host 0.0.0.0 --port 8000
 
-.PHONY: build
+.PHONY: docker-build
 docker-build:
 	docker build -f infra/build/Dockerfile -t retail-ranker-api:latest .
 
-.PHONY: up
+.PHONY: docker-up
 docker-up:
 	docker compose -f infra/docker-compose.yaml up -d --wait
 
-.PHONY: down
+.PHONY: docker-down
 docker-down:
 	docker compose -f infra/docker-compose.yaml down
 

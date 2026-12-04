@@ -70,6 +70,14 @@ ADMIN_STOCK_CODE_PATTERNS = (
 ADMIN_STOCK_CODE_REGEX = f"(?i)(?:{'|'.join(ADMIN_STOCK_CODE_PATTERNS)})"
 ADMIN_DESCRIPTION_REGEX = r"^[a-z\s\?\*\.]+$"
 
+COLUMN_NULL_DTYPES: dict[str, pl.DataType] = {
+    "invoice": pl.Utf8,
+    "description": pl.Utf8,
+    "stock_code": pl.Utf8,
+    "country": pl.Utf8,
+    "customer_id": pl.Int64,
+}
+
 COLUMN_CLEANERS: dict[str, Callable[[pl.Expr], pl.Expr]] = {
     "invoice": lambda col: col.cast(pl.Utf8).str.strip_chars(),
     "description": lambda col: col.str.strip_chars(),
@@ -118,13 +126,46 @@ def normalize_column_names(df: pl.DataFrame) -> pl.DataFrame:
     return df.rename({old: new for old, new in zip(df.columns, new_columns)})
 
 
+def _validate_customer_id_column(df: pl.DataFrame, col_dtype: pl.DataType) -> None:
+    """Validate that a non-null ``customer_id`` column can be safely cast to Int64.
+
+    Args:
+        df: Source DataFrame containing a ``customer_id`` column.
+        col_dtype: Polars dtype of the ``customer_id`` column.
+
+    Raises:
+        TypeError: If ``customer_id`` has Boolean dtype.
+        ValueError: If a floating-point ``customer_id`` contains NaN, infinity,
+            fractional values, or values outside the Int64 range.
+    """
+    if col_dtype == pl.Boolean:
+        raise TypeError('Column "customer_id" cannot have Boolean dtype')
+    if not col_dtype.is_float():
+        return
+
+    has_invalid_float = df.select(
+        (
+            pl.col("customer_id").is_not_null()
+            & (~pl.col("customer_id").is_finite() | (pl.col("customer_id") != pl.col("customer_id").floor()))
+        ).any()
+    ).item()
+    if has_invalid_float:
+        raise ValueError('Column "customer_id" contains non-finite or fractional float values')
+
+    try:
+        df.select(pl.col("customer_id").cast(pl.Int64))
+    except pl.exceptions.InvalidOperationError as exc:
+        raise ValueError('Column "customer_id" contains values outside the Int64 range') from exc
+
+
 def clean_object_columns(df: pl.DataFrame) -> pl.DataFrame:
     """Clean whitespace and datatypes in object columns.
 
     Strips outer whitespace from "invoice", "description", "stock_code",
     and "country", casts "invoice" and "stock_code" (as well as all-null
-    string columns) to Utf8, and parses "invoice_date" only when it is
-    stored as a string column.
+    string columns) to Utf8, casts "customer_id" (including all-null columns)
+    to Int64 without silent float truncation, and parses "invoice_date" only
+    when it is stored as a string column.
 
     Args:
         df: A Polars DataFrame with normalized column names.
@@ -133,16 +174,21 @@ def clean_object_columns(df: pl.DataFrame) -> pl.DataFrame:
         A Polars DataFrame with cleaned object columns.
 
     Raises:
-        TypeError: If df is not a polars.DataFrame.
+        TypeError: If df is not a polars.DataFrame or "customer_id" is Boolean.
+        ValueError: If a floating-point "customer_id" column contains NaN,
+            infinity, fractional non-integer values, or values outside Int64.
     """
     validate_dataframe(df)
     expressions: list[pl.Expr] = []
     for column, cleaner in COLUMN_CLEANERS.items():
         if column not in df.columns:
             continue
-        if df.schema[column] == pl.Null:
-            expressions.append(pl.col(column).cast(pl.Utf8).alias(column))
+        col_dtype = df.schema[column]
+        if col_dtype == pl.Null:
+            expressions.append(pl.col(column).cast(COLUMN_NULL_DTYPES[column]).alias(column))
         else:
+            if column == "customer_id":
+                _validate_customer_id_column(df, col_dtype)
             expressions.append(cleaner(pl.col(column)).alias(column))
 
     if "invoice_date" in df.columns and df.schema["invoice_date"] == pl.String:

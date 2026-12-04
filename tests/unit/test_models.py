@@ -189,6 +189,25 @@ def test_validate_tensor_index_bounds_accepts_in_bounds_and_rejects_overflows():
     with pytest.raises(ValueError, match="country_idx \\(4\\) exceeds config.num_countries \\(3\\) for unit test"):
         validate_tensor_index_bounds(cand, hist, torch.tensor([1, 4]), config, "unit test")
 
+    # Empty tensors are vacuously valid and must not raise reduction errors.
+    validate_tensor_index_bounds(
+        torch.empty((0,), dtype=torch.long),
+        torch.empty((0, 2), dtype=torch.long),
+        torch.empty((0,), dtype=torch.long),
+        config,
+        "unit test",
+    )
+
+    # Negative indices are rejected across all three index tensors.
+    with pytest.raises(ValueError, match="candidate_item_idx \\(-1\\) must be >= 0 for unit test"):
+        validate_tensor_index_bounds(torch.tensor([-1, 2]), hist, country, config, "unit test")
+
+    with pytest.raises(ValueError, match="history_item_indices value \\(-2\\) must be >= 0 for unit test"):
+        validate_tensor_index_bounds(cand, torch.tensor([[1, -2]]), country, config, "unit test")
+
+    with pytest.raises(ValueError, match="country_idx \\(-1\\) must be >= 0 for unit test"):
+        validate_tensor_index_bounds(cand, hist, torch.tensor([-1, 1]), config, "unit test")
+
 
 def test_series_to_tensor_handles_dtype_conversion_read_only_buffers_and_empty_series():
     int64_series = pl.Series("x", [1, 2, 3], dtype=pl.Int64)
@@ -758,3 +777,40 @@ def test_load_model_artifact_blocks_unsafe_pickle_execution(tmp_path: Path):
 
     with pytest.raises(pickle.UnpicklingError, match="Weights only load failed"):
         load_model_artifact(unsafe_path)
+
+
+@pytest.mark.parametrize(
+    "history_aggregation",
+    [HISTORY_AGGREGATION_MEAN, HISTORY_AGGREGATION_TARGET_ATTENTION],
+)
+def test_dcn_ranker_interleaved_padding_history_matches_right_padded(history_aggregation: str):
+    torch.manual_seed(11)
+    model = DCNRanker(_make_small_config(dropout=0.0, history_aggregation=history_aggregation))
+    model.eval()
+
+    cand = torch.tensor([3, 3], dtype=torch.long)
+    hist = torch.tensor([[1, 0, 2], [1, 2, 0]], dtype=torch.long)
+    country = torch.tensor([1, 1], dtype=torch.long)
+    month = torch.tensor([6, 6], dtype=torch.long)
+
+    logits = model(cand, hist, country, month)
+    assert torch.isfinite(logits).all()
+    assert logits[0].item() == pytest.approx(logits[1].item(), abs=1e-6)
+
+    pool_logits = model.score_candidate_pool(
+        torch.tensor([[3, 4], [3, 4]], dtype=torch.long),
+        hist,
+        country,
+        month,
+    )
+    assert torch.isfinite(pool_logits).all()
+    assert torch.allclose(pool_logits[0], pool_logits[1], atol=1e-6)
+    assert pool_logits[0, 0].item() == pytest.approx(logits[0].item(), abs=1e-6)
+
+    # Backward pass over interleaved padding produces finite gradients.
+    model.train()
+    loss = model(cand, hist, country, month).sum()
+    loss.backward()
+    for param in model.parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all()
