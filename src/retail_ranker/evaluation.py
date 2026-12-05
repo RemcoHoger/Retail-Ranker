@@ -34,7 +34,7 @@ from sklearn.metrics import ndcg_score
 import torch
 from torch import nn
 
-from configs.configs import run_config
+from configs.configs import EvaluationConfig, run_config
 from retail_ranker.features import DEFAULT_MAX_HISTORY_LEN
 from retail_ranker.models import (
     DCNRanker,
@@ -51,11 +51,11 @@ from retail_ranker.validation import (
     validate_ranking_dataframe,
 )
 
-DEFAULT_EVAL_K = 10
-DEFAULT_NUM_EVAL_NEGATIVES = 99
+DEFAULT_EVAL_K = EvaluationConfig.eval_k
+DEFAULT_NUM_EVAL_NEGATIVES = EvaluationConfig.num_eval_negatives
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
-EVAL_CHUNK_SIZE = 512
-EVAL_BCE_BATCH_SIZE = 8192
+EVAL_CHUNK_SIZE = EvaluationConfig.eval_chunk_size
+EVAL_BCE_BATCH_SIZE = EvaluationConfig.eval_bce_batch_size
 
 
 def _compute_test_bce_loss(

@@ -51,6 +51,7 @@ import polars as pl
 import torch
 from torch import nn
 
+from configs.configs import ModelConfig, PathsConfig
 from retail_ranker.features import GLOBAL_COUNTRY_KEY
 from retail_ranker.validation import (
     NUM_MONTHS,
@@ -60,18 +61,18 @@ from retail_ranker.validation import (
     validate_real_number,
 )
 
-DEFAULT_ITEM_EMB_DIM = 32
-DEFAULT_COUNTRY_EMB_DIM = 8
-DEFAULT_MONTH_EMB_DIM = 4
-DEFAULT_NUM_CROSS_LAYERS = 2
-DEFAULT_MLP_HIDDEN_DIMS = (64, 32)
-DEFAULT_DROPOUT = 0.2
+DEFAULT_ITEM_EMB_DIM = ModelConfig.item_emb_dim
+DEFAULT_COUNTRY_EMB_DIM = ModelConfig.country_emb_dim
+DEFAULT_MONTH_EMB_DIM = ModelConfig.month_emb_dim
+DEFAULT_NUM_CROSS_LAYERS = ModelConfig.num_cross_layers
+DEFAULT_MLP_HIDDEN_DIMS = ModelConfig.mlp_hidden_dims
+DEFAULT_DROPOUT = ModelConfig.dropout
 HISTORY_AGGREGATION_TARGET_ATTENTION = "target_attention"
 HISTORY_AGGREGATION_MEAN = "mean"
 VALID_HISTORY_AGGREGATIONS = frozenset({HISTORY_AGGREGATION_TARGET_ATTENTION, HISTORY_AGGREGATION_MEAN})
-DEFAULT_HISTORY_AGGREGATION = HISTORY_AGGREGATION_TARGET_ATTENTION
+DEFAULT_HISTORY_AGGREGATION = ModelConfig.history_aggregation
 
-MODEL_ARTIFACT_FILENAME = "dcn_model.pt"
+MODEL_ARTIFACT_FILENAME = PathsConfig.model_artifact_filename
 UNSPECIFIED_COUNTRY = "Unspecified"
 POPULARITY_REQUIRED_COLUMNS = frozenset({"country", "stock_code", "popularity_score"})
 

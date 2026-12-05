@@ -53,7 +53,7 @@ import torch
 from torch import nn
 from torch.utils.data import BatchSampler, DataLoader, RandomSampler, SequentialSampler, TensorDataset
 
-from configs.configs import PathsConfig, run_config
+from configs.configs import PathsConfig, TrainingConfig, run_config
 from retail_ranker.evaluation import (
     DEFAULT_EVAL_K,
     DEFAULT_NUM_EVAL_NEGATIVES,
@@ -90,16 +90,16 @@ from retail_ranker.validation import (
     validate_real_number,
 )
 
-DEFAULT_EPOCHS = 5
-DEFAULT_BATCH_SIZE = 1024
-DEFAULT_LEARNING_RATE = 1e-3
-DEFAULT_WEIGHT_DECAY = 1e-4
-DEFAULT_CONTEXT_DROPOUT = 0.1
+DEFAULT_EPOCHS = TrainingConfig.epochs
+DEFAULT_BATCH_SIZE = TrainingConfig.batch_size
+DEFAULT_LEARNING_RATE = TrainingConfig.learning_rate
+DEFAULT_WEIGHT_DECAY = TrainingConfig.weight_decay
+DEFAULT_CONTEXT_DROPOUT = TrainingConfig.context_dropout
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
 DEFAULT_ARTIFACTS_DIR = PathsConfig.models_dir
 
-METRICS_ARTIFACT_FILENAME = "metrics.json"
-DEFAULT_MLFLOW_EXPERIMENT = "retail-ranker"
+METRICS_ARTIFACT_FILENAME = PathsConfig.metrics_artifact_filename
+DEFAULT_MLFLOW_EXPERIMENT = TrainingConfig.mlflow_experiment
 FEATURE_OUTPUT_REQUIRED_KEYS = frozenset({"train_ranking", "test_ranking", "popularity", "mappings"})
 
 PARENT_RUN_NAME = "retail-ranker-pipeline"

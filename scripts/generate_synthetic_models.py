@@ -23,7 +23,7 @@ from pathlib import Path
 import polars as pl
 import torch
 
-from configs.configs import PathsConfig
+from configs.configs import PathsConfig, run_config
 from retail_ranker.features import (
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     GLOBAL_COUNTRY_KEY,
@@ -33,7 +33,7 @@ from retail_ranker.features import (
 from retail_ranker.models import MODEL_ARTIFACT_FILENAME, DCNConfig, DCNRanker, save_model_artifact
 
 DEFAULT_OUTPUT_DIR = Path(PathsConfig.models_dir)
-DEFAULT_SEED = 42
+DEFAULT_SEED = run_config.default_random_seed
 NUM_SYNTHETIC_ITEMS = 6
 SYNTHETIC_COUNTRIES = ("United Kingdom", "France")
 SYNTHETIC_CUSTOMER_IDS = (1001, 1002)

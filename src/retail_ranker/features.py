@@ -46,7 +46,7 @@ from typing import Any
 
 import polars as pl
 
-from configs.configs import run_config
+from configs.configs import FeatureConfig, PathsConfig, run_config
 from retail_ranker.data import main as load_cleaned_data
 from retail_ranker.validation import (
     INT64_MAX as INT64_MAX,
@@ -60,15 +60,15 @@ from retail_ranker.validation import (
     validate_positive_int,
 )
 
-DEFAULT_TRAIN_FRACTION = 0.8
-DEFAULT_MAX_HISTORY_LEN = 50
-DEFAULT_NUM_NEGATIVES = 4
+DEFAULT_TRAIN_FRACTION = FeatureConfig.train_fraction
+DEFAULT_MAX_HISTORY_LEN = FeatureConfig.max_history_len
+DEFAULT_NUM_NEGATIVES = FeatureConfig.num_negatives
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
 GLOBAL_COUNTRY_KEY = "__GLOBAL__"
 
-POPULARITY_ARTIFACT_FILENAME = "popularity.parquet"
-MAPPINGS_ARTIFACT_FILENAME = "mappings.json"
-CUSTOMER_HISTORIES_ARTIFACT_FILENAME = "customer_histories.parquet"
+POPULARITY_ARTIFACT_FILENAME = PathsConfig.popularity_artifact_filename
+MAPPINGS_ARTIFACT_FILENAME = PathsConfig.mappings_artifact_filename
+CUSTOMER_HISTORIES_ARTIFACT_FILENAME = PathsConfig.customer_histories_artifact_filename
 
 SPLIT_REQUIRED_COLUMNS = frozenset({"invoice_date", "invoice"})
 POPULARITY_REQUIRED_COLUMNS = frozenset({"country", "stock_code", "invoice"})

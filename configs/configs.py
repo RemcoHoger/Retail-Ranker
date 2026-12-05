@@ -1,4 +1,9 @@
-"""Configuration dataclasses for data paths, training runs, and API serving."""
+"""Centralized stdlib-only configuration dataclasses for paths, features, training, evaluation, and API serving.
+
+Kept strictly free of third-party imports so the slim serving Docker image
+(``infra/build/Dockerfile``) can import ``configs.configs`` without pulling
+training or orchestration dependencies.
+"""
 
 from dataclasses import dataclass
 import os
@@ -34,19 +39,68 @@ def _parse_positive_int_env(env_name: str, default: int | None = None) -> int | 
 
 @dataclass(init=False, frozen=True)
 class PathsConfig:
+    """Filesystem paths and serving artifact filenames shared by offline and online stages."""
+
     raw_data_path: str = "data/raw/data.xlsx"
     processed_data_path: str = "data/processed"
     processed_parquet_path: str = "data/processed/data.parquet"
     models_dir: str = "models"
+    model_artifact_filename: str = "dcn_model.pt"
+    popularity_artifact_filename: str = "popularity.parquet"
+    mappings_artifact_filename: str = "mappings.json"
+    customer_histories_artifact_filename: str = "customer_histories.parquet"
+    metrics_artifact_filename: str = "metrics.json"
 
 
 @dataclass(frozen=True)
 class _RunConfig:
-    """
-    This class should not be used directly without instantiation. Always use the run_config in this module.
-    """
+    """Global run-level constants. Use the module-level ``run_config`` instance."""
 
     default_random_seed: int = 42
+
+
+@dataclass(init=False, frozen=True)
+class ModelConfig:
+    """Default architectural hyperparameters for ``DCNRanker``."""
+
+    item_emb_dim: int = 32
+    country_emb_dim: int = 8
+    month_emb_dim: int = 4
+    num_cross_layers: int = 2
+    mlp_hidden_dims: tuple[int, ...] = (64, 32)
+    dropout: float = 0.2
+    history_aggregation: str = "target_attention"
+
+
+@dataclass(init=False, frozen=True)
+class FeatureConfig:
+    """Default feature-engineering parameters for temporal splitting and history encoding."""
+
+    train_fraction: float = 0.8
+    max_history_len: int = 50
+    num_negatives: int = 4
+
+
+@dataclass(init=False, frozen=True)
+class TrainingConfig:
+    """Default optimization and experiment-tracking settings for CPU training."""
+
+    epochs: int = 5
+    batch_size: int = 1024
+    learning_rate: float = 1e-3
+    weight_decay: float = 1e-4
+    context_dropout: float = 0.1
+    mlflow_experiment: str = "retail-ranker"
+
+
+@dataclass(init=False, frozen=True)
+class EvaluationConfig:
+    """Default offline ranking benchmark settings."""
+
+    eval_k: int = 10
+    num_eval_negatives: int = 99
+    eval_chunk_size: int = 512
+    eval_bce_batch_size: int = 8192
 
 
 @dataclass(frozen=True)
@@ -96,13 +150,6 @@ class APIConfig:
             max_candidates=max_candidates,
             torch_num_threads=torch_num_threads,
         )
-
-
-@dataclass(
-    init=False,
-)
-class ModelConfig:
-    pass
 
 
 run_config = _RunConfig()
