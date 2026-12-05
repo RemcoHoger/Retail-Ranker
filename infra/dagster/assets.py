@@ -29,7 +29,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from dagster import AssetExecutionContext, MetadataValue, asset
+from dagster import AssetExecutionContext, Backoff, MetadataValue, RetryPolicy, asset
 import polars as pl
 
 from retail_ranker.data import main as run_data_pipeline
@@ -72,6 +72,11 @@ _SERVING_FEATURE_ARTIFACT_FILENAMES = (
     MAPPINGS_ARTIFACT_FILENAME,
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
 )
+DEFAULT_ASSET_RETRY_POLICY = RetryPolicy(
+    max_retries=2,
+    delay=2,
+    backoff=Backoff.EXPONENTIAL,
+)
 
 
 def _collect_existing_artifact_paths(artifacts_dir: Path, model_path: Path, metrics_path: Path) -> list[Path]:
@@ -93,7 +98,7 @@ def _collect_existing_artifact_paths(artifacts_dir: Path, model_path: Path, metr
     return artifact_paths
 
 
-@asset(group_name="retail_ranker")
+@asset(group_name="retail_ranker", retry_policy=DEFAULT_ASSET_RETRY_POLICY)
 def cleaned_transactions(context: AssetExecutionContext) -> pl.DataFrame:
     """Load and clean raw retail transaction records.
 
@@ -113,7 +118,7 @@ def cleaned_transactions(context: AssetExecutionContext) -> pl.DataFrame:
     return cleaned_df
 
 
-@asset(group_name="retail_ranker")
+@asset(group_name="retail_ranker", retry_policy=DEFAULT_ASSET_RETRY_POLICY)
 def ranking_features(
     context: AssetExecutionContext,
     cleaned_transactions: pl.DataFrame,
@@ -148,7 +153,7 @@ def ranking_features(
     return feature_outputs
 
 
-@asset(group_name="retail_ranker")
+@asset(group_name="retail_ranker", retry_policy=DEFAULT_ASSET_RETRY_POLICY)
 def trained_ranker(
     context: AssetExecutionContext,
     ranking_features: dict[str, Any],
@@ -207,7 +212,7 @@ def trained_ranker(
     }
 
 
-@asset(group_name="retail_ranker")
+@asset(group_name="retail_ranker", retry_policy=DEFAULT_ASSET_RETRY_POLICY)
 def evaluation_metrics(
     context: AssetExecutionContext,
     ranking_features: dict[str, Any],

@@ -8,6 +8,7 @@ recovery after a simulated mid-training failure.
 """
 
 from pathlib import Path
+import time
 
 from dagster import FilesystemIOManager, materialize
 from fastapi.testclient import TestClient
@@ -285,12 +286,20 @@ def test_dagster_fault_tolerance_recovery_preserves_models_and_reuses_upstream(
     mlflow.set_tracking_uri(mlflow_uri)
     try:
         # Phase 1: upstream succeeds and persists to FilesystemIOManager; trained_ranker fails cleanly.
-        monkeypatch.setattr(dagster_assets, "train_dcn_model", _failing_train)
-        failed_result = materialize(
-            [cleaned_transactions, ranking_features, trained_ranker, evaluation_metrics],
-            resources={"io_manager": fs_io_manager},
-            raise_on_error=False,
-        )
+        virtual_now = [time.time()]
+
+        def _fake_sleep(seconds: float) -> None:
+            virtual_now[0] += seconds + 1e-3
+
+        with monkeypatch.context() as retry_clock_ctx:
+            retry_clock_ctx.setattr("time.time", lambda: virtual_now[0])
+            retry_clock_ctx.setattr("time.sleep", _fake_sleep)
+            retry_clock_ctx.setattr(dagster_assets, "train_dcn_model", _failing_train)
+            failed_result = materialize(
+                [cleaned_transactions, ranking_features, trained_ranker, evaluation_metrics],
+                resources={"io_manager": fs_io_manager},
+                raise_on_error=False,
+            )
         assert not failed_result.success
         assert call_counts == {"data": 1, "features": 1}
         assert (dagster_io_dir / "ranking_features").is_file()

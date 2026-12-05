@@ -182,12 +182,25 @@ def test_prometheus_alertmanager_and_alert_rules_configs():
 
     rules_doc = yaml.safe_load(ALERT_RULES_PATH.read_text(encoding="utf-8"))
     rules = rules_doc["groups"][0]["rules"]
-    alert_rule = next(r for r in rules if r["alert"] == "HighColdStartFallbackRatio")
-    assert alert_rule["for"] == "15s"
-    expr = " ".join(alert_rule["expr"].split())
-    assert 'sum(rate(rank_requests_total{is_cold_start="true"}[5m]))' in expr
-    assert "clamp_min" in expr
-    assert ">= 5" in expr
+    cold_rule = next(r for r in rules if r["alert"] == "HighColdStartFallbackRatio")
+    assert cold_rule["for"] == "15s"
+    cold_expr = " ".join(cold_rule["expr"].split())
+    assert 'sum(rate(rank_requests_total{is_cold_start="true"}[5m]))' in cold_expr
+    assert "clamp_min" in cold_expr
+    assert ">= 5" in cold_expr
+
+    down_rule = next(r for r in rules if r["alert"] == "RetailRankerAPIDown")
+    assert down_rule["for"] == "15s"
+    assert down_rule["labels"]["severity"] == "critical"
+    assert 'up{job="retail-ranker-api"} == 0' in down_rule["expr"]
+
+    err_rule = next(r for r in rules if r["alert"] == "HighAPIErrorRate")
+    assert err_rule["for"] == "30s"
+    assert err_rule["labels"]["severity"] == "critical"
+    err_expr = " ".join(err_rule["expr"].split())
+    assert 'handler="/v1/rank"' in err_expr
+    assert 'status="5xx"' in err_expr
+    assert "clamp_min" in err_expr
 
     am = yaml.safe_load(ALERTMANAGER_CONFIG_PATH.read_text(encoding="utf-8"))
     assert am["route"]["receiver"] == "null"
