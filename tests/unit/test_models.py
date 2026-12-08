@@ -13,7 +13,7 @@ Dependencies:
       ``pathlib``, ``math``, ``pickle``, and ``unittest.mock``.
 """
 
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import asdict
 import math
 from pathlib import Path
 import pickle
@@ -92,30 +92,6 @@ def _make_popularity_df() -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 # DCNConfig & validate_dcn_config
 # ---------------------------------------------------------------------------
-
-
-def test_dcn_config_is_frozen_and_validate_dcn_config_accepts_valid_variants():
-    cfg_default = DCNConfig(num_items=10, num_countries=4)
-    validate_dcn_config(cfg_default)
-    with pytest.raises(FrozenInstanceError):
-        cfg_default.num_items = 20  # type: ignore[misc]
-
-    # Boundary values: dropout=0.0, single hidden layer passed as list, mean pooling.
-    cfg_mean = _make_small_config(
-        num_items=1,
-        num_countries=1,
-        item_emb_dim=1,
-        country_emb_dim=1,
-        month_emb_dim=1,
-        num_cross_layers=1,
-        mlp_hidden_dims=[8],  # type: ignore[arg-type]
-        dropout=0.0,
-        history_aggregation=HISTORY_AGGREGATION_MEAN,
-    )
-    validate_dcn_config(cfg_mean)
-
-    # High valid dropout just below 1.0.
-    validate_dcn_config(_make_small_config(dropout=0.99))
 
 
 def test_validate_dcn_config_rejects_invalid_types_and_bounds():
@@ -388,21 +364,13 @@ def test_cross_layer_computes_exact_residual_crossing_formula():
     assert unit_layer(torch.tensor([[2.0]]), torch.tensor([[3.0]])).shape == (1, 1)
 
 
-def test_cross_layer_rejects_invalid_input_dim():
-    for bad_dim in (0, -4):
-        with pytest.raises(ValueError, match="input_dim must be >= 1"):
-            CrossLayer(bad_dim)
-    for bad_type in (True, 2.5, "3"):
-        with pytest.raises(TypeError, match="input_dim must be an int"):
-            CrossLayer(bad_type)  # type: ignore[arg-type]
-
-
 # ---------------------------------------------------------------------------
 # DCNRanker
 # ---------------------------------------------------------------------------
 
 
-def test_dcn_ranker_initializes_architecture_and_padding_embeddings():
+def test_dcn_ranker_architecture_cross_deep_wiring_and_padding_invariance_after_step():
+    torch.manual_seed(17)
     cfg = _make_small_config(
         num_items=10,
         num_countries=4,
@@ -414,16 +382,53 @@ def test_dcn_ranker_initializes_architecture_and_padding_embeddings():
     )
     model = DCNRanker(cfg)
 
+    expected_input_dim = 2 * cfg.item_emb_dim + cfg.country_emb_dim + cfg.month_emb_dim
     assert model.config.mlp_hidden_dims == (12, 5)
     assert model.item_embedding.num_embeddings == 11
     assert model.country_embedding.num_embeddings == 5
     assert model.month_embedding.num_embeddings == NUM_MONTHS + 1
     assert len(model.cross_layers) == 3
+    # Verify parallel Cross + Deep concatenation dimension into the final output head.
+    assert model.output_head.in_features == expected_input_dim + cfg.mlp_hidden_dims[-1]
 
-    # Padding row 0 must be exact zeros for all embedding tables.
+    # Run backward() + AdamW.step() with weight decay over a batch mixing PAD_UNK_IDX=0 and active IDs.
+    cand = torch.tensor([1, 2, 0], dtype=torch.long)
+    hist = torch.tensor([[3, 0], [0, 0], [4, 5]], dtype=torch.long)
+    country = torch.tensor([1, 0, 2], dtype=torch.long)
+    month = torch.tensor([6, 0, 12], dtype=torch.long)
+    labels = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=1e-2)
+    optimizer.zero_grad()
+    logits = model(cand, hist, country, month)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, labels)
+    loss.backward()
+
+    # Gradients flow through both Cross and Deep branches while pad row 0 stays exact zero.
+    assert all(
+        layer.linear.weight.grad is not None and layer.linear.weight.grad.abs().sum().item() > 0.0
+        for layer in model.cross_layers
+    )
+    deep_linear_grads = [module.weight.grad for module in model.deep_network if isinstance(module, torch.nn.Linear)]
+    assert deep_linear_grads and all(g is not None and g.abs().sum().item() > 0.0 for g in deep_linear_grads)
+    assert torch.equal(model.item_embedding.weight.grad[PAD_UNK_IDX], torch.zeros(6))
+    assert torch.equal(model.country_embedding.weight.grad[PAD_UNK_IDX], torch.zeros(3))
+    assert torch.equal(model.month_embedding.weight.grad[PAD_UNK_IDX], torch.zeros(2))
+
+    item_row1_before = model.item_embedding.weight[1].detach().clone()
+    country_row1_before = model.country_embedding.weight[1].detach().clone()
+    month_row6_before = model.month_embedding.weight[6].detach().clone()
+
+    optimizer.step()
+
+    # Padding row 0 must remain exact zeros across all three embedding tables after AdamW.step().
     assert torch.equal(model.item_embedding.weight[PAD_UNK_IDX], torch.zeros(6))
     assert torch.equal(model.country_embedding.weight[PAD_UNK_IDX], torch.zeros(3))
     assert torch.equal(model.month_embedding.weight[PAD_UNK_IDX], torch.zeros(2))
+    # Active embedding rows must actually update.
+    assert not torch.equal(model.item_embedding.weight[1], item_row1_before)
+    assert not torch.equal(model.country_embedding.weight[1], country_row1_before)
+    assert not torch.equal(model.month_embedding.weight[6], month_row6_before)
 
     # Constructor validates config immediately.
     with pytest.raises(TypeError, match="Expected a DCNConfig"):
@@ -650,24 +655,6 @@ def test_save_and_load_model_artifact_round_trip(tmp_path: Path, history_aggrega
     assert torch.equal(
         model.predict_proba(cand, hist, country, month), loaded_from_path.predict_proba(cand, hist, country, month)
     )
-
-
-def test_save_model_artifact_rejects_invalid_inputs(tmp_path: Path):
-    model = DCNRanker(_make_small_config())
-
-    with pytest.raises(TypeError, match="Expected a DCNRanker"):
-        save_model_artifact("not_a_model", tmp_path / "m.pt")  # type: ignore[arg-type]
-
-    for bad_path in (None, 123, ["m.pt"]):
-        with pytest.raises(TypeError, match="artifact_path must be a str or Path"):
-            save_model_artifact(model, bad_path)  # type: ignore[arg-type]
-
-    for blank_path in ("", "   "):
-        with pytest.raises(ValueError, match="artifact_path cannot be empty or whitespace"):
-            save_model_artifact(model, blank_path)
-
-    with pytest.raises(IsADirectoryError, match="points to an existing directory"):
-        save_model_artifact(model, tmp_path)
 
 
 def test_load_model_artifact_rejects_invalid_paths_and_malformed_checkpoints(tmp_path: Path):

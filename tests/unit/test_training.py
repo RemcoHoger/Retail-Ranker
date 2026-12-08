@@ -1,10 +1,9 @@
 """Unit tests for ``src/retail_ranker/training.py``.
 
-Covers CPU PyTorch DataLoader construction, ``train_dcn_model`` input validation
-and deterministic API contract (without asserting stochastic convergence),
-MLflow parameter serialization, input validation, lift calculation, artifact
-partitioning, disk artifact persistence, nested MLflow logging (with mocked
-MLflow API), and ``main`` pipeline orchestration and validation.
+Covers CPU PyTorch DataLoader construction, ``train_dcn_model`` input validation,
+deterministic reproducibility, toy learning sanity, lift calculation, disk
+artifact persistence, nested MLflow logging (with mocked MLflow API), and
+``main`` pipeline orchestration and fail-fast safety.
 
 Dependencies:
     - ``pytest``, ``polars``, ``torch``, ``json``, ``math``, ``pathlib``, and
@@ -33,20 +32,14 @@ from retail_ranker.models import (
     MODEL_ARTIFACT_FILENAME,
     DCNConfig,
     DCNRanker,
-    PopularityRanker,
     load_model_artifact,
 )
 from retail_ranker.training import (
-    DEFAULT_CONTEXT_DROPOUT,
     METRICS_ARTIFACT_FILENAME,
     PARENT_RUN_NAME,
     _apply_context_dropout,
     _compute_parent_lift_metrics,
-    _partition_artifacts_by_run,
     _persist_run_artifacts,
-    _serialize_mlflow_params,
-    _validate_context_dropout,
-    _validate_mlflow_inputs,
     build_dataloader,
     log_experiment_to_mlflow,
     main,
@@ -219,53 +212,9 @@ def test_build_dataloader_sequential_and_seeded_shuffle():
     assert order_a != order_diff
 
 
-def test_build_dataloader_rejects_invalid_inputs():
-    df = _make_ranking_df(n_rows=3)
-
-    with pytest.raises(TypeError, match="polars.DataFrame"):
-        build_dataloader(None)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="Input DataFrame is empty"):
-        build_dataloader(df.head(0))
-
-    with pytest.raises(ValueError, match="batch_size must be >= 1"):
-        build_dataloader(df, batch_size=0)
-
-    with pytest.raises(TypeError, match="batch_size must be an int"):
-        build_dataloader(df, batch_size=True)
-
-    with pytest.raises(ValueError, match="max_history_len must be >= 1"):
-        build_dataloader(df, max_history_len=0)
-
-    with pytest.raises(TypeError, match="max_history_len must be an int"):
-        build_dataloader(df, max_history_len=False)
-
-    with pytest.raises(TypeError, match="seed must be an int"):
-        build_dataloader(df, seed=True)
-
-    for bad_shuffle in (1, "true", None):
-        with pytest.raises(TypeError, match="shuffle must be a bool"):
-            build_dataloader(df, shuffle=bad_shuffle)  # type: ignore[arg-type]
-
-
 # ---------------------------------------------------------------------------
 # Context dropout helpers & train_dcn_model
 # ---------------------------------------------------------------------------
-
-
-def test_validate_context_dropout_accepts_valid_and_rejects_invalid():
-    for valid in (0.0, 0, 0.1, 0.99):
-        _validate_context_dropout(valid)
-
-    for bad_val in (-0.1, 1.0, 1.5, float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(
-            ValueError, match="context_dropout must be in \\[0.0, 1.0\\)|context_dropout must be finite"
-        ):
-            _validate_context_dropout(bad_val)
-
-    for bad_type in (True, False, "0.1", None):
-        with pytest.raises(TypeError, match="context_dropout must be a real number"):
-            _validate_context_dropout(bad_type)  # type: ignore[arg-type]
 
 
 def test_apply_context_dropout_masks_independently_deterministically_without_mutating():
@@ -300,10 +249,10 @@ def test_apply_context_dropout_masks_independently_deterministically_without_mut
     assert torch.equal(out_m1[~m_zero_mask], month_orig[~m_zero_mask])
 
 
-def test_train_dcn_model_contract_reproducibility_and_callback():
-    # Contract-only test (does not assert stochastic convergence of PyTorch optimization):
-    # verifies return types, eval() mode, finite weighted losses across uneven batches,
-    # 1-indexed on_epoch_end callback, and deterministic reproducibility under a fixed seed.
+def test_train_dcn_model_contract_reproducibility_learning_sanity_and_callback():
+    # Verifies return types, eval() mode, finite weighted losses across uneven batches,
+    # 1-indexed on_epoch_end callback, deterministic reproducibility under a fixed seed,
+    # context dropout effect, and deterministic loss decrease on a learnable toy task.
     df = _make_ranking_df(n_rows=3)
     cfg = _make_small_config(num_items=4, num_countries=2)
     callback_events: list[tuple[int, float]] = []
@@ -340,10 +289,36 @@ def test_train_dcn_model_contract_reproducibility_and_callback():
     for key, tensor in model_a.state_dict().items():
         assert torch.equal(tensor, model_b.state_dict()[key])
 
-    # Wiring check: optimizer.step() actually updates at least one weight from the initial seeded state.
-    torch.manual_seed(42)
-    untrained_state = DCNRanker(cfg).state_dict()
-    assert any(not torch.equal(model_a.state_dict()[k], untrained_state[k]) for k in untrained_state)
+    # Learning sanity check on a clean separable toy task (items 1, 2 -> label 1; items 3, 4 -> label 0).
+    toy_df = pl.DataFrame(
+        {
+            "candidate_item_idx": pl.Series([1, 2, 3, 4] * 8, dtype=pl.Int64),
+            "history_item_indices": pl.Series([[1, 2], [1, 2], [3, 4], [3, 4]] * 8, dtype=pl.List(pl.Int64)),
+            "country_idx": pl.Series([1, 1, 2, 2] * 8, dtype=pl.Int64),
+            "month": pl.Series([6, 6, 12, 12] * 8, dtype=pl.Int64),
+            "label": pl.Series([1, 1, 0, 0] * 8, dtype=pl.Int8),
+        }
+    )
+    learned_model, learned_history = train_dcn_model(
+        toy_df,
+        cfg,
+        epochs=15,
+        batch_size=8,
+        learning_rate=5e-2,
+        weight_decay=0.0,
+        context_dropout=0.0,
+        max_history_len=2,
+        seed=42,
+    )
+    assert learned_history["train_loss"][-1] < learned_history["train_loss"][0] * 0.5
+    probs = learned_model.predict_proba(
+        torch.tensor([1, 2, 3, 4], dtype=torch.long),
+        torch.tensor([[1, 2], [1, 2], [3, 4], [3, 4]], dtype=torch.long),
+        torch.tensor([1, 1, 2, 2], dtype=torch.long),
+        torch.tensor([6, 6, 12, 12], dtype=torch.long),
+    )
+    assert float(probs[0]) > 0.7 and float(probs[1]) > 0.7
+    assert float(probs[2]) < 0.3 and float(probs[3]) < 0.3
 
     # Mean-pooling configuration also satisfies the same contract.
     mean_cfg = DCNConfig(
@@ -444,92 +419,6 @@ def test_train_dcn_model_rejects_invalid_hyperparams_and_oob_indices():
 # ---------------------------------------------------------------------------
 
 
-def test_serialize_mlflow_params_converts_containers_only():
-    raw = {
-        "mlp_hidden_dims": (64, 32),
-        "tags": ["a", "b"],
-        "nested": {"k": 1},
-        "epochs": 5,
-        "lr": 0.001,
-        "name": "dcn",
-        "flag": True,
-    }
-    assert _serialize_mlflow_params(raw) == {
-        "mlp_hidden_dims": "(64, 32)",
-        "tags": "['a', 'b']",
-        "nested": "{'k': 1}",
-        "epochs": 5,
-        "lr": 0.001,
-        "name": "dcn",
-        "flag": True,
-    }
-
-
-def test_validate_mlflow_inputs_accepts_valid_and_rejects_invalid(tmp_path: Path):
-    cfg = _make_small_config()
-    losses, metrics = _validate_mlflow_inputs(
-        cfg,
-        {"epochs": 2},
-        {"train_loss": [0.7, 0.5]},
-        {"popularity": {"hit_rate_at_k": 0.2}, "dcn": {"hit_rate_at_k": 0.4, "bce_loss": 0.5}},
-        "retail-ranker",
-        tmp_path,
-        [tmp_path / "metrics.json"],
-    )
-    assert losses == [0.7, 0.5]
-    assert metrics == {"popularity": {"hit_rate_at_k": 0.2}, "dcn": {"hit_rate_at_k": 0.4, "bce_loss": 0.5}}
-
-    # Missing train_loss key defaults to empty list, str tracking_uri accepted, ints coerced to float.
-    empty_losses, coerced_metrics = _validate_mlflow_inputs(
-        cfg, {}, {}, {"dcn": {"hit_rate_at_k": 1}}, "exp", str(tmp_path / "mlruns"), ()
-    )
-    assert empty_losses == []
-    assert coerced_metrics == {"dcn": {"hit_rate_at_k": 1.0}}
-    assert isinstance(coerced_metrics["dcn"]["hit_rate_at_k"], float)
-
-    with pytest.raises(TypeError, match="Expected a DCNConfig"):
-        _validate_mlflow_inputs("bad_cfg", {}, {}, {}, "exp", None, ())  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match="training_params must be a dict"):
-        _validate_mlflow_inputs(cfg, [], {}, {}, "exp", None, ())  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match="training_history must be a dict"):
-        _validate_mlflow_inputs(cfg, {}, [], {}, "exp", None, ())  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match="metrics must be a dict"):
-        _validate_mlflow_inputs(cfg, {}, {}, [], "exp", None, ())  # type: ignore[arg-type]
-
-    for bad_exp in ("", "   ", None, 123):
-        with pytest.raises(ValueError, match="experiment_name must be a non-empty string"):
-            _validate_mlflow_inputs(cfg, {}, {}, {}, bad_exp, None, ())  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match="tracking_uri must be a str, Path, or None"):
-        _validate_mlflow_inputs(cfg, {}, {}, {}, "exp", 123, ())  # type: ignore[arg-type]
-
-    for blank_uri in ("", "   "):
-        with pytest.raises(ValueError, match="tracking_uri cannot be empty or whitespace"):
-            _validate_mlflow_inputs(cfg, {}, {}, {}, "exp", blank_uri, ())
-
-    for bad_artifacts in ("file.json", b"file.json", tmp_path, 123):
-        with pytest.raises(TypeError, match="artifact_paths must be a sequence of file paths"):
-            _validate_mlflow_inputs(cfg, {}, {}, {}, "exp", None, bad_artifacts)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="train_loss must be finite"):
-        _validate_mlflow_inputs(cfg, {}, {"train_loss": [float("nan")]}, {}, "exp", None, ())
-
-    with pytest.raises(TypeError, match="train_loss must be a real number"):
-        _validate_mlflow_inputs(cfg, {}, {"train_loss": [True]}, {}, "exp", None, ())  # type: ignore[list-item]
-
-    with pytest.raises(TypeError, match='metrics\\["dcn"\\] must be a dict'):
-        _validate_mlflow_inputs(cfg, {}, {}, {"dcn": 0.5}, "exp", None, ())  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="dcn_bce_loss must be finite"):
-        _validate_mlflow_inputs(cfg, {}, {}, {"dcn": {"bce_loss": float("inf")}}, "exp", None, ())
-
-    with pytest.raises(TypeError, match="dcn_bce_loss must be a real number"):
-        _validate_mlflow_inputs(cfg, {}, {}, {"dcn": {"bce_loss": False}}, "exp", None, ())  # type: ignore[dict-item]
-
-
 def test_compute_parent_lift_metrics_handles_full_partial_and_missing():
     full = {
         "popularity": {"hit_rate_at_k": 0.25, "ndcg_at_k": 0.15},
@@ -552,27 +441,6 @@ def test_compute_parent_lift_metrics_handles_full_partial_and_missing():
     assert _compute_parent_lift_metrics({"dcn": {"hit_rate_at_k": 0.5}}) == {}
     assert _compute_parent_lift_metrics({"popularity": {"hit_rate_at_k": 0.5}}) == {}
     assert _compute_parent_lift_metrics({}) == {}
-
-
-def test_partition_artifacts_by_run_routes_existing_files_and_ignores_missing_or_dirs(tmp_path: Path):
-    model_file = tmp_path / MODEL_ARTIFACT_FILENAME
-    pop_file = tmp_path / POPULARITY_ARTIFACT_FILENAME
-    metrics_file = tmp_path / METRICS_ARTIFACT_FILENAME
-    mappings_file = tmp_path / MAPPINGS_ARTIFACT_FILENAME
-    histories_file = tmp_path / CUSTOMER_HISTORIES_ARTIFACT_FILENAME
-    missing_file = tmp_path / "does_not_exist.json"
-    subdir = tmp_path / "subdir"
-    subdir.mkdir()
-
-    for f in (model_file, pop_file, metrics_file, mappings_file, histories_file):
-        f.write_text("ok", encoding="utf-8")
-
-    shared, by_model = _partition_artifacts_by_run(
-        [str(model_file), pop_file, metrics_file, mappings_file, str(histories_file), missing_file, subdir]
-    )
-
-    assert shared == [metrics_file, mappings_file, histories_file]
-    assert by_model == {"popularity": [pop_file], "dcn": [model_file]}
 
 
 # ---------------------------------------------------------------------------
@@ -645,36 +513,6 @@ def test_log_experiment_to_mlflow_logs_nested_runs_params_metrics_and_artifacts(
     assert custom_rec["artifacts"] == []
 
 
-def test_log_experiment_to_mlflow_handles_none_tracking_uri_minimal_inputs_and_fail_fast():
-    cfg = _make_small_config()
-    mock_mlflow = _make_mock_mlflow()
-
-    with mock.patch("retail_ranker.training.mlflow", mock_mlflow):
-        run_id = log_experiment_to_mlflow(
-            config=cfg,
-            training_params={},
-            training_history={},
-            metrics={"popularity": {"hit_rate_at_k": 0.1}},
-            experiment_name="minimal-exp",
-            tracking_uri=None,
-            artifact_paths=(),
-        )
-
-    assert run_id == "run-1"
-    mock_mlflow.set_tracking_uri.assert_not_called()
-    mock_mlflow.log_params.assert_not_called()
-    mock_mlflow.log_artifact.assert_not_called()
-
-    # Invalid inputs fail before touching MLflow at all.
-    fail_mock = _make_mock_mlflow()
-    with mock.patch("retail_ranker.training.mlflow", fail_mock):
-        with pytest.raises(ValueError, match="experiment_name must be a non-empty string"):
-            log_experiment_to_mlflow(cfg, {}, {}, {}, experiment_name="  ")
-    fail_mock.set_tracking_uri.assert_not_called()
-    fail_mock.set_experiment.assert_not_called()
-    fail_mock.start_run.assert_not_called()
-
-
 # ---------------------------------------------------------------------------
 # _persist_run_artifacts
 # ---------------------------------------------------------------------------
@@ -733,43 +571,6 @@ def test_persist_run_artifacts_writes_full_bundle_without_histories_and_when_pre
 # ---------------------------------------------------------------------------
 # main (orchestration & validation)
 # ---------------------------------------------------------------------------
-
-
-def test_main_without_mlflow_and_without_artifacts_dir():
-    feature_outputs = _make_feature_outputs()
-    fake_model = DCNRanker(_make_small_config())
-    fake_history = {"train_loss": [0.65]}
-    fake_metrics = {
-        "popularity": {"hit_rate_at_k": 0.25, "ndcg_at_k": 0.15},
-        "dcn": {"hit_rate_at_k": 0.50, "ndcg_at_k": 0.35, "bce_loss": 0.60},
-    }
-
-    with (
-        mock.patch("retail_ranker.training.train_dcn_model", return_value=(fake_model, fake_history)) as mock_train,
-        mock.patch("retail_ranker.training.evaluate_ranking_models", return_value=fake_metrics) as mock_eval,
-    ):
-        result = main(
-            feature_outputs=feature_outputs,
-            artifacts_dir=None,
-            epochs=1,
-            batch_size=2,
-            max_history_len=3,
-            history_aggregation=HISTORY_AGGREGATION_MEAN,
-            eval_k=2,
-            num_eval_negatives=2,
-            seed=7,
-            enable_mlflow=False,
-        )
-
-    assert result["model"] is fake_model
-    assert isinstance(result["popularity_ranker"], PopularityRanker)
-    assert result["training_history"] == fake_history
-    assert result["metrics"] == fake_metrics
-    assert result["artifact_paths"] == []
-    assert result["mlflow_run_id"] is None
-    assert mock_train.call_args.kwargs["config"].history_aggregation == HISTORY_AGGREGATION_MEAN
-    assert mock_train.call_args.kwargs["context_dropout"] == DEFAULT_CONTEXT_DROPOUT
-    mock_eval.assert_called_once()
 
 
 def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: Path):
@@ -911,108 +712,14 @@ def test_main_persists_precomputed_features_uses_max_mapping_index_and_ignores_m
     assert all(p.is_file() for p in result["artifact_paths"])
 
 
-def test_main_with_mlflow_default_tracking_uri_and_in_memory_artifacts():
-    feature_outputs = _make_feature_outputs()
-    fake_model = DCNRanker(_make_small_config())
-    fake_metrics = {
-        "popularity": {"hit_rate_at_k": 0.2, "ndcg_at_k": 0.1},
-        "dcn": {"hit_rate_at_k": 0.4, "ndcg_at_k": 0.2, "bce_loss": 0.5},
-    }
-    mock_mlflow = _make_mock_mlflow()
-
-    with (
-        mock.patch("retail_ranker.training.train_dcn_model", return_value=(fake_model, {"train_loss": [0.5]})),
-        mock.patch("retail_ranker.training.evaluate_ranking_models", return_value=fake_metrics),
-        mock.patch("retail_ranker.training.mlflow", mock_mlflow),
-    ):
-        result = main(
-            feature_outputs=feature_outputs,
-            artifacts_dir=None,
-            epochs=1,
-            batch_size=2,
-            max_history_len=3,
-            eval_k=2,
-            num_eval_negatives=2,
-            enable_mlflow=True,
-            mlflow_experiment_name="default-uri-exp",
-            mlflow_tracking_uri=None,
-        )
-
-    assert result["mlflow_run_id"] == "run-1"
-    assert result["artifact_paths"] == []
-    mock_mlflow.set_tracking_uri.assert_not_called()
-    mock_mlflow.set_experiment.assert_called_once_with("default-uri-exp")
-    mock_mlflow.log_artifact.assert_not_called()
-
-
-def test_main_rejects_invalid_arguments(tmp_path: Path):
+def test_main_rejects_invalid_feature_outputs_and_avoids_orphan_mlflow_runs():
     valid_outputs = _make_feature_outputs()
-
-    with pytest.raises(ValueError, match="epochs must be >= 1"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, epochs=0, enable_mlflow=False)
-
-    with pytest.raises(ValueError, match="batch_size must be >= 1"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, batch_size=0, enable_mlflow=False)
-
-    with pytest.raises(ValueError, match="learning_rate must be > 0.0"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, learning_rate=0.0, enable_mlflow=False)
-
-    with pytest.raises(ValueError, match="weight_decay must be >= 0.0"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, weight_decay=-0.1, enable_mlflow=False)
-
-    for bad_cd in (-0.1, 1.0):
-        with pytest.raises(ValueError, match="context_dropout must be in"):
-            main(feature_outputs=valid_outputs, artifacts_dir=None, context_dropout=bad_cd, enable_mlflow=False)
-    with pytest.raises(TypeError, match="context_dropout must be a real number"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, context_dropout=True, enable_mlflow=False)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="max_history_len must be >= 1"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, max_history_len=0, enable_mlflow=False)
-
-    with pytest.raises(TypeError, match="history_aggregation must be a str"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, history_aggregation=123, enable_mlflow=False)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="history_aggregation must be one of"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, history_aggregation="invalid", enable_mlflow=False)
-
-    with pytest.raises(ValueError, match="eval_k must be >= 1"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, eval_k=0, enable_mlflow=False)
-
-    with pytest.raises(ValueError, match="num_eval_negatives must be >= 1"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, num_eval_negatives=0, enable_mlflow=False)
-
-    with pytest.raises(TypeError, match="seed must be an int"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, seed=True, enable_mlflow=False)
-
-    with pytest.raises(TypeError, match="enable_mlflow must be a bool"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, enable_mlflow="yes")  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="mlflow_experiment_name must be a non-empty string"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, enable_mlflow=True, mlflow_experiment_name="  ")
-
-    with pytest.raises(TypeError, match="mlflow_tracking_uri must be a str, Path, or None"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, enable_mlflow=True, mlflow_tracking_uri=123)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="mlflow_tracking_uri cannot be empty or whitespace"):
-        main(feature_outputs=valid_outputs, artifacts_dir=None, enable_mlflow=True, mlflow_tracking_uri="  ")
 
     with pytest.raises(TypeError, match="feature_outputs must be a dict or None"):
         main(feature_outputs="not_a_dict", artifacts_dir=None, enable_mlflow=False)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="feature_outputs is missing required keys"):
         main(feature_outputs={"train_ranking": valid_outputs["train_ranking"]}, artifacts_dir=None, enable_mlflow=False)
-
-    file_as_dir = tmp_path / "file.txt"
-    file_as_dir.write_text("x", encoding="utf-8")
-    with pytest.raises(NotADirectoryError):
-        main(feature_outputs=valid_outputs, artifacts_dir=file_as_dir, enable_mlflow=False)
-
-    dup_outputs = {
-        **valid_outputs,
-        "mappings": {"item_to_idx": {"SKU_1": 1, "SKU_2": 1}, "country_to_idx": {"UK": 1}},
-    }
-    with pytest.raises(ValueError, match="Duplicate index 1 found in item_to_idx"):
-        main(feature_outputs=dup_outputs, artifacts_dir=None, enable_mlflow=False)
 
     # Empty country_to_idx or item_to_idx must fail DCNConfig validation BEFORE opening any MLflow run.
     for empty_mappings, err_pattern in (

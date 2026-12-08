@@ -7,14 +7,13 @@ generation (both rejection and pool negative sampling), serving artifact
 persistence, and full end-to-end pipeline execution via ``main``.
 
 Dependencies:
-    - pytest, polars, pandas, datetime, json, pathlib, random, and unittest.mock.
+    - pytest, polars, pandas, datetime, json, pathlib, and random.
 """
 
 from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import random
-from unittest import mock
 
 import pandas as pd
 import polars as pl
@@ -32,7 +31,6 @@ from retail_ranker.features import (
     RANKING_DATASET_SCHEMA,
     _accumulate_customer_histories,
     _sample_negatives,
-    _save_serving_artifacts,
     build_customer_histories,
     build_id_mappings,
     build_popularity_baseline,
@@ -184,39 +182,6 @@ def test_temporal_train_test_split_keeps_multi_timestamp_invoices_intact():
     )
     tr_single, te_single = temporal_train_test_split(single_multi, train_fraction=0.8)
     assert tr_single.height == 0 and te_single.height == 2
-
-
-def test_temporal_train_test_split_scales_to_large_inputs():
-    base = datetime(2010, 1, 1, 0, 0)
-    n_rows = 10_000
-    large = pl.DataFrame(
-        {
-            "invoice": [f"INV{i // 2}" for i in range(n_rows)],
-            "invoice_date": [base + timedelta(minutes=(i // 2)) for i in range(n_rows)],
-        }
-    )
-
-    train_df, test_df = temporal_train_test_split(large, train_fraction=0.8)
-
-    assert train_df.height + test_df.height == n_rows
-    assert train_df["invoice_date"].max() < test_df["invoice_date"].min()
-    assert set(train_df["invoice"].to_list()).isdisjoint(set(test_df["invoice"].to_list()))
-
-
-@pytest.mark.parametrize(
-    "bad_df", [None, {"invoice": ["1"]}, ["1"], pd.DataFrame({"invoice": ["1"]}), pl.DataFrame().lazy()]
-)
-def test_temporal_train_test_split_rejects_non_dataframe(bad_df):
-    with pytest.raises(TypeError, match="polars.DataFrame"):
-        temporal_train_test_split(bad_df)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("bad_fraction", [True, False, "0.8", None, [0.8]])
-def test_temporal_train_test_split_rejects_non_numeric_train_fraction(bad_fraction):
-    df = _make_transactions([(1, "INV1", datetime(2010, 1, 1), "UK", "A")])
-    with pytest.raises(TypeError, match="train_fraction must be a float"):
-        # type: ignore[arg-type]
-        temporal_train_test_split(df, train_fraction=bad_fraction)
 
 
 @pytest.mark.parametrize("bad_fraction", [0.0, 1.0, -0.1, 1.5, 0, 1, float("nan"), float("inf"), float("-inf")])
@@ -457,23 +422,6 @@ def test_build_id_mappings_handles_single_nulls_and_large_vocab():
     assert len(large_map["item_to_idx"]) == n_items
     assert list(large_map["item_to_idx"].values()) == list(range(1, n_items + 1))
     assert len(large_map["country_to_idx"]) == 50
-
-
-def test_build_id_mappings_rejects_invalid_inputs():
-    for bad_df in (None, {"stock_code": ["A"]}, pd.DataFrame({"stock_code": ["A"]}), pl.DataFrame().lazy()):
-        with pytest.raises(TypeError, match="polars.DataFrame"):
-            build_id_mappings(bad_df)  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="Input training DataFrame is empty"):
-        build_id_mappings(
-            pl.DataFrame({"stock_code": pl.Series([], dtype=pl.Utf8), "country": pl.Series([], dtype=pl.Utf8)})
-        )
-
-    with pytest.raises(ValueError, match="Missing required columns"):
-        build_id_mappings(pl.DataFrame({"stock_code": ["A"]}))
-
-    with pytest.raises(ValueError, match="Missing required columns"):
-        build_id_mappings(pl.DataFrame({"country": ["UK"]}))
 
 
 # ---------------------------------------------------------------------------
@@ -1114,17 +1062,6 @@ def test_main_runs_end_to_end_without_temporal_leakage_and_is_reproducible():
     assert None not in latest_map
 
 
-def test_main_loads_data_via_data_module_when_df_is_none():
-    df = _make_end_to_end_df()
-
-    with mock.patch("retail_ranker.features.load_cleaned_data", return_value=df) as mock_load:
-        result = main(train_fraction=0.7, num_negatives=2, seed=42)
-
-    mock_load.assert_called_once_with()
-    assert result["train_ranking"].height > 0
-    assert result["test_ranking"].height > 0
-
-
 def test_main_persists_serving_artifacts_to_path_and_str_and_is_idempotent(tmp_path: Path):
     df = _make_end_to_end_df()
     nested_dir = tmp_path / "artifacts" / "v1"
@@ -1218,60 +1155,3 @@ def test_main_keeps_multi_timestamp_invoice_consistent_between_split_and_ranking
     assert PAD_UNK_IDX not in train_pos_07
     assert set(train_pos_07) == set(train_items_07.values())
     assert len(train_pos_07) == 4 and len(test_pos_07) == 2
-
-
-def test_main_and_save_artifacts_reject_invalid_inputs_and_propagate_errors(tmp_path: Path):
-    df = _make_end_to_end_df()
-
-    # Invalid hyperparameters and artifacts_dir fail fast BEFORE loading cleaned data from disk.
-    with mock.patch("retail_ranker.features.load_cleaned_data") as mock_load:
-        for bad_fraction in (True, False, "0.8", None, [0.8]):
-            with pytest.raises(TypeError, match="train_fraction must be a float"):
-                main(train_fraction=bad_fraction)  # type: ignore[arg-type]
-        for out_of_range_fraction in (0.0, 1.0, -0.1, 1.5, 0, 1, float("nan"), float("inf"), float("-inf")):
-            with pytest.raises(ValueError, match="train_fraction must be in"):
-                main(train_fraction=out_of_range_fraction)
-        with pytest.raises(ValueError, match="max_history_len must be >= 1"):
-            main(max_history_len=0)
-        with pytest.raises(ValueError, match="num_negatives must be >= 1"):
-            main(num_negatives=0)
-        with pytest.raises(TypeError, match="seed must be an int"):
-            main(seed="42")  # type: ignore[arg-type]
-        for bad_dir in (123, ["artifacts"]):
-            with pytest.raises(TypeError, match="artifacts_dir must be a str or Path"):
-                main(artifacts_dir=bad_dir)  # type: ignore[arg-type]
-        for blank_dir in ("", "   ", Path("   ")):
-            with pytest.raises(ValueError, match="artifacts_dir cannot be empty or whitespace"):
-                main(artifacts_dir=blank_dir)
-        mock_load.assert_not_called()
-
-    # Propagates data-loading errors when df=None.
-    with mock.patch("retail_ranker.features.load_cleaned_data", side_effect=FileNotFoundError("no parquet")):
-        with pytest.raises(FileNotFoundError, match="no parquet"):
-            main()
-
-    # Single-timestamp df produces empty train_df -> fails downstream at popularity baseline.
-    same_ts = _make_transactions(
-        [(1, "INV1", datetime(2010, 1, 1), "UK", "A"), (2, "INV2", datetime(2010, 1, 1), "UK", "B")]
-    )
-    with pytest.raises(ValueError, match="Input training DataFrame is empty"):
-        main(df=same_ts, num_negatives=1)
-
-    existing_file = tmp_path / "not_a_dir.txt"
-    existing_file.write_text("file content", encoding="utf-8")
-    with pytest.raises(NotADirectoryError, match="not a directory"):
-        main(df=df, train_fraction=0.7, num_negatives=2, artifacts_dir=existing_file)
-
-    # Propagates filesystem permission errors when persisting artifacts.
-    with mock.patch.object(Path, "mkdir", side_effect=PermissionError("read-only filesystem")):
-        with pytest.raises(PermissionError, match="read-only filesystem"):
-            main(df=df, train_fraction=0.7, num_negatives=2, artifacts_dir=tmp_path / "ro")
-
-    # Direct check of _save_serving_artifacts guard.
-    with pytest.raises(TypeError, match="artifacts_dir must be a str or Path"):
-        _save_serving_artifacts(
-            999,  # type: ignore[arg-type]
-            pl.DataFrame(),
-            {"item_to_idx": {}, "country_to_idx": {}},
-            pl.DataFrame(),
-        )

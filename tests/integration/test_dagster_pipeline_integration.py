@@ -7,6 +7,8 @@ evaluation, MLflow tracking, and FastAPI serving, plus ``FilesystemIOManager``
 recovery after a simulated mid-training failure.
 """
 
+import json
+import math
 from pathlib import Path
 import time
 
@@ -201,17 +203,49 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
         ):
             assert (artifacts_dir / filename).is_file(), f"Missing persisted artifact: {filename}"
 
+        persisted_metrics = json.loads((artifacts_dir / METRICS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
+        assert set(persisted_metrics.keys()) == {"dcn", "popularity"}
+        for model_key in ("dcn", "popularity"):
+            for metric_key in ("hit_rate_at_k", "ndcg_at_k"):
+                value = persisted_metrics[model_key][metric_key]
+                assert math.isfinite(value) and 0.0 <= value <= 1.0
+        assert math.isfinite(persisted_metrics["dcn"]["bce_loss"]) and persisted_metrics["dcn"]["bce_loss"] >= 0.0
+
         eval_output = result.output_for_node("evaluation_metrics")
         run_id = eval_output["mlflow_run_id"]
         assert run_id is not None
 
         mlflow_client = mlflow.tracking.MlflowClient(tracking_uri=mlflow_uri)
         parent_run = mlflow_client.get_run(run_id)
+        assert parent_run.data.metrics["hit_rate_lift_at_k"] == pytest.approx(
+            persisted_metrics["dcn"]["hit_rate_at_k"] - persisted_metrics["popularity"]["hit_rate_at_k"]
+        )
+        assert parent_run.data.metrics["ndcg_lift_at_k"] == pytest.approx(
+            persisted_metrics["dcn"]["ndcg_at_k"] - persisted_metrics["popularity"]["ndcg_at_k"]
+        )
+        parent_artifact_names = {a.path for a in mlflow_client.list_artifacts(run_id)}
+        assert {METRICS_ARTIFACT_FILENAME, MAPPINGS_ARTIFACT_FILENAME, CUSTOMER_HISTORIES_ARTIFACT_FILENAME}.issubset(
+            parent_artifact_names
+        )
+
         child_runs = mlflow_client.search_runs(
             experiment_ids=[parent_run.info.experiment_id],
             filter_string=f"tags.mlflow.parentRunId = '{run_id}'",
         )
-        assert {run.info.run_name for run in child_runs} == {"dcn-ranker", "popularity-baseline"}
+        child_by_name = {run.info.run_name: run for run in child_runs}
+        assert set(child_by_name.keys()) == {"dcn-ranker", "popularity-baseline"}
+
+        dcn_run = child_by_name["dcn-ranker"]
+        assert dcn_run.data.metrics["hit_rate_at_k"] == pytest.approx(persisted_metrics["dcn"]["hit_rate_at_k"])
+        assert dcn_run.data.metrics["ndcg_at_k"] == pytest.approx(persisted_metrics["dcn"]["ndcg_at_k"])
+        assert dcn_run.data.metrics["bce_loss"] == pytest.approx(persisted_metrics["dcn"]["bce_loss"])
+        assert math.isfinite(dcn_run.data.metrics["train_loss"]) and dcn_run.data.metrics["train_loss"] >= 0.0
+        assert MODEL_ARTIFACT_FILENAME in {a.path for a in mlflow_client.list_artifacts(dcn_run.info.run_id)}
+
+        pop_run = child_by_name["popularity-baseline"]
+        assert pop_run.data.metrics["hit_rate_at_k"] == pytest.approx(persisted_metrics["popularity"]["hit_rate_at_k"])
+        assert pop_run.data.metrics["ndcg_at_k"] == pytest.approx(persisted_metrics["popularity"]["ndcg_at_k"])
+        assert POPULARITY_ARTIFACT_FILENAME in {a.path for a in mlflow_client.list_artifacts(pop_run.info.run_id)}
     finally:
         mlflow.set_tracking_uri(previous_tracking_uri)
 
@@ -232,6 +266,10 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
         dcn_body = dcn_resp.json()
         assert dcn_body["model_used"] == "dcn"
         assert dcn_body["is_cold_start"] is False
+        assert [item["rank"] for item in dcn_body["items"]] == [1, 2, 3]
+        dcn_scores = [item["score"] for item in dcn_body["items"]]
+        assert dcn_scores == sorted(dcn_scores, reverse=True)
+        assert all(0.0 < score < 1.0 for score in dcn_scores[:-1])
         assert dcn_body["items"][-1] == {"stock_code": "UNSEEN_SKU", "score": 0.0, "rank": 3}
 
         cold_resp = client.post(
@@ -239,8 +277,12 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
             json={"country": "United Kingdom", "candidate_stock_codes": ["SKU_1", "SKU_2", "SKU_6"]},
         )
         assert cold_resp.status_code == 200
-        assert cold_resp.json()["model_used"] == "popularity"
-        assert cold_resp.json()["is_cold_start"] is True
+        cold_body = cold_resp.json()
+        assert cold_body["model_used"] == "popularity"
+        assert cold_body["is_cold_start"] is True
+        cold_scores = [item["score"] for item in cold_body["items"]]
+        assert cold_scores == sorted(cold_scores, reverse=True)
+        assert [item["rank"] for item in cold_body["items"]] == [1, 2, 3]
 
 
 def test_dagster_fault_tolerance_recovery_preserves_models_and_reuses_upstream(

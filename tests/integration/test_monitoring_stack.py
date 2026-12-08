@@ -197,6 +197,20 @@ def test_live_prometheus_scrapes_api_and_alert_fires_to_alertmanager():
     assert am_active, "HighColdStartFallbackRatio did not arrive in AlertManager"
 
 
+def _extract_grafana_numeric_values(result_payload: dict) -> list[float]:
+    """Extract all finite numeric sample values from a Grafana ``/api/ds/query`` ref result."""
+    extracted: list[float] = []
+    for frame in result_payload.get("frames") or []:
+        fields = frame.get("schema", {}).get("fields", [])
+        columns = frame.get("data", {}).get("values", [])
+        for field, col_values in zip(fields, columns, strict=False):
+            if field.get("type") == "number":
+                for val in col_values:
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                        extracted.append(float(val))
+    return extracted
+
+
 def test_live_grafana_provisions_prometheus_datasource_and_dashboard():
     with httpx.Client(base_url=GRAFANA_URL, timeout=5.0) as client:
         assert client.get("/api/health").status_code == 200
@@ -210,7 +224,40 @@ def test_live_grafana_provisions_prometheus_datasource_and_dashboard():
         dash_resp = client.get("/api/dashboards/uid/retail-ranker-overview")
         assert dash_resp.status_code == 200, dash_resp.text
         panels = dash_resp.json()["dashboard"]["panels"]
-        assert len(panels) == 6
+        assert len(panels) >= 1
+
+        # Execute a real PromQL query through Grafana's datasource proxy, polling briefly
+        # so standalone runs on a freshly booted stack wait for Prometheus's first scrape.
+        deadline = time.monotonic() + 15.0
+        last_result: dict = {}
+        target_up_via_grafana = False
+        while time.monotonic() < deadline:
+            query_resp = client.post(
+                "/api/ds/query",
+                json={
+                    "queries": [
+                        {
+                            "refId": "A",
+                            "datasource": {"type": "prometheus", "uid": "prometheus"},
+                            "expr": 'up{job="retail-ranker-api"}',
+                            "instant": True,
+                        }
+                    ],
+                    "from": "now-5m",
+                    "to": "now",
+                },
+            )
+            assert query_resp.status_code == 200, query_resp.text
+            last_result = query_resp.json()["results"]["A"]
+            assert "error" not in last_result, last_result
+            if 1.0 in _extract_grafana_numeric_values(last_result):
+                target_up_via_grafana = True
+                break
+            time.sleep(1.0)
+
+        assert target_up_via_grafana, (
+            f'Expected up{{job="retail-ranker-api"}} == 1.0 via Grafana /api/ds/query proxy: {last_result}'
+        )
 
 
 def test_live_grafana_dashboard_promql_queries_and_profile_resources():

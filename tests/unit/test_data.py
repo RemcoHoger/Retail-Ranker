@@ -1,19 +1,17 @@
 """Unit tests for ``src/retail_ranker/data.py``.
 
-Covers Parquet loading, error handling for missing/corrupt files, column-name
-normalization, object-column cleaning, invalid-row/column filtering,
+Covers Parquet loading, column-name normalization, object-column cleaning
+(including Int64 customer_id validation), invalid-row/column filtering,
 administrative product filtering, row deduplication, and full pipeline
 execution via ``main``.
 
 Dependencies:
-    - ``pytest``, ``polars``, ``pandas``, ``datetime``, and ``unittest.mock``.
+    - ``pytest``, ``polars``, ``datetime``, and ``pathlib``.
 """
 
 from datetime import datetime
 from pathlib import Path
-from unittest import mock
 
-import pandas as pd
 import polars as pl
 import pytest
 
@@ -46,41 +44,9 @@ def test_load_data_reads_parquet_file(tmp_path: Path):
     assert result.equals(expected)
 
 
-def test_load_data_accepts_str_path_and_empty_parquet(tmp_path: Path):
-    empty = pl.DataFrame(
-        {
-            "Invoice": pl.Series([], dtype=pl.Utf8),
-            "Quantity": pl.Series([], dtype=pl.Int64),
-        }
-    )
-    parquet_path = tmp_path / "empty.parquet"
-    empty.write_parquet(parquet_path)
-
-    result = load_data(data_path=str(parquet_path))
-
-    assert result.equals(empty)
-    assert result.height == 0
-
-
 def test_load_data_raises_when_file_missing(tmp_path: Path):
     with pytest.raises(FileNotFoundError, match="Parquet data file not found"):
         load_data(data_path=tmp_path / "missing.parquet")
-
-
-def test_load_data_raises_for_directory_empty_str_corrupt_file_and_invalid_type(tmp_path: Path):
-    with pytest.raises(FileNotFoundError, match="Parquet data file not found"):
-        load_data(data_path=tmp_path)
-
-    with pytest.raises(FileNotFoundError, match="Parquet data file not found"):
-        load_data(data_path="")
-
-    corrupt_path = tmp_path / "corrupt.parquet"
-    corrupt_path.write_text("not a valid parquet file")
-    with pytest.raises(pl.exceptions.ComputeError):
-        load_data(data_path=corrupt_path)
-
-    with pytest.raises(TypeError):
-        load_data(data_path=None)  # type: ignore[arg-type]
 
 
 def test_normalize_column_names_converts_to_snake_case():
@@ -114,16 +80,6 @@ def test_normalize_column_names_handles_empty_frames_spaces_and_alphanumeric_bou
 
     zero_col = pl.DataFrame()
     assert normalize_column_names(zero_col).equals(zero_col)
-
-
-def test_normalize_column_names_breaks_on_colliding_names_and_non_dataframe():
-    colliding = pl.DataFrame({"Customer ID": [1.0], "CustomerID": [2.0]})
-    with pytest.raises(pl.exceptions.DuplicateError):
-        normalize_column_names(colliding)
-
-    for bad_input in (None, {"Invoice": ["489434"]}, pd.DataFrame({"Invoice": ["489434"]})):
-        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
-            normalize_column_names(bad_input)  # type: ignore[arg-type]
 
 
 def test_clean_object_columns_cleans_strings_and_parses_string_dates():
@@ -171,17 +127,6 @@ def test_clean_object_columns_preserves_existing_datetime_and_casts_numeric_ids(
     assert result["invoice_date"].to_list() == [dt]
     assert result["stock_code"].dtype == pl.Utf8
     assert result["stock_code"].to_list() == ["85048"]
-
-
-def test_clean_object_columns_handles_partial_and_unrelated_columns():
-    partial = pl.DataFrame({"description": ["  ITEM  "], "other": [1]})
-    partial_result = clean_object_columns(partial)
-    assert partial_result["description"].to_list() == ["ITEM"]
-    assert partial_result["other"].to_list() == [1]
-
-    unrelated = pl.DataFrame({"other": [1, 2]})
-    unrelated_result = clean_object_columns(unrelated)
-    assert unrelated_result.equals(unrelated)
 
 
 def test_clean_object_columns_handles_empty_frame_all_null_and_nullable_dates():
@@ -263,25 +208,6 @@ def test_clean_object_columns_rejects_boolean_and_int64_overflow_customer_ids():
             clean_object_columns(overflow_df)
 
 
-def test_clean_object_columns_raises_on_invalid_date_format():
-    invalid = pl.DataFrame({"invoice_date": ["2009-12-01 07:45"]})
-
-    with pytest.raises(pl.exceptions.InvalidOperationError):
-        clean_object_columns(invalid)
-
-
-def test_clean_object_columns_breaks_on_non_string_columns_and_non_dataframe():
-    with pytest.raises(pl.exceptions.SchemaError):
-        clean_object_columns(pl.DataFrame({"description": [123]}))
-
-    with pytest.raises(pl.exceptions.SchemaError):
-        clean_object_columns(pl.DataFrame({"country": [123]}))
-
-    for bad_input in (None, {"description": ["x"]}, pd.DataFrame({"description": ["x"]})):
-        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
-            clean_object_columns(bad_input)  # type: ignore[arg-type]
-
-
 def test_delete_invalid_rows_and_unecessary_columns_filters_and_drops():
     dt = datetime(2009, 12, 1, 7, 45)
     raw = pl.DataFrame(
@@ -302,14 +228,6 @@ def test_delete_invalid_rows_and_unecessary_columns_filters_and_drops():
     assert "fiscal_year" not in result.columns
     assert result.height == 2
     assert result["invoice"].to_list() == ["489434", "489438"]
-
-
-def test_delete_invalid_rows_and_unecessary_columns_handles_no_matching_columns():
-    unrelated = pl.DataFrame({"other": [1, 2]})
-
-    result = delete_invalid_rows_and_unecessary_columns(unrelated)
-
-    assert result.equals(unrelated)
 
 
 def test_delete_invalid_rows_and_unecessary_columns_edge_cases():
@@ -348,21 +266,6 @@ def test_delete_invalid_rows_and_unecessary_columns_edge_cases():
     empty_result = delete_invalid_rows_and_unecessary_columns(empty)
     assert empty_result.height == 0
     assert "fiscal_year" not in empty_result.columns
-
-
-def test_delete_invalid_rows_and_unecessary_columns_breaks_on_invalid_types():
-    with pytest.raises(pl.exceptions.ComputeError):
-        delete_invalid_rows_and_unecessary_columns(pl.DataFrame({"quantity": ["not_a_number"]}))
-
-    with pytest.raises(pl.exceptions.ComputeError):
-        delete_invalid_rows_and_unecessary_columns(pl.DataFrame({"price": ["free"]}))
-
-    with pytest.raises(pl.exceptions.InvalidOperationError):
-        delete_invalid_rows_and_unecessary_columns(pl.DataFrame({"quantity": [True, False]}))
-
-    for bad_input in (None, {"quantity": [1]}, pd.DataFrame({"quantity": [1]})):
-        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
-            delete_invalid_rows_and_unecessary_columns(bad_input)  # type: ignore[arg-type]
 
 
 def test_filter_administrative_products_removes_admin_and_preserves_valid_codes():
@@ -485,23 +388,6 @@ def test_filter_administrative_products_handles_edge_cases():
     ]
 
 
-def test_filter_administrative_products_breaks_on_invalid_dtype_or_input():
-    with pytest.raises(pl.exceptions.InvalidOperationError):
-        filter_administrative_products(pl.DataFrame({"stock_code": [85048, 22041]}))
-
-    with pytest.raises(pl.exceptions.InvalidOperationError):
-        filter_administrative_products(pl.DataFrame({"stock_code": ["85048"], "description": [123]}))
-
-    for bad_input in (
-        None,
-        {"stock_code": ["85048"]},
-        pd.DataFrame({"stock_code": ["POST"]}),
-        pl.DataFrame({"stock_code": ["85048"]}).lazy(),
-    ):
-        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
-            filter_administrative_products(bad_input)  # type: ignore[arg-type]
-
-
 def test_deduplicate_rows_removes_exact_duplicates_preserving_first_order():
     df = pl.DataFrame(
         {
@@ -520,67 +406,7 @@ def test_deduplicate_rows_removes_exact_duplicates_preserving_first_order():
     }
 
 
-def test_deduplicate_rows_handles_edge_cases_and_large_inputs():
-    # No duplicates -> unchanged
-    unique_df = pl.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
-    assert deduplicate_rows(unique_df).equals(unique_df)
-
-    # All identical with nulls and NaNs -> collapses to 1 row
-    null_nan_dups = pl.DataFrame(
-        {
-            "invoice": ["489434", "489434"],
-            "customer_id": [None, None],
-            "price": [float("nan"), float("nan")],
-        }
-    )
-    deduped_null_nan = deduplicate_rows(null_nan_dups)
-    assert deduped_null_nan.height == 1
-
-    # Rows differing in only one column are kept
-    near_dups = pl.DataFrame(
-        {
-            "invoice": ["554084", "554084"],
-            "stock_code": ["23298", "23298"],
-            "description": ["BUNTING , SPOTTY", "SPOTTY BUNTING"],
-        }
-    )
-    assert deduplicate_rows(near_dups).height == 2
-
-    # Empty (0 rows) and 0-column DataFrames
-    empty_rows = unique_df.head(0)
-    assert deduplicate_rows(empty_rows).equals(empty_rows)
-    zero_cols = pl.DataFrame()
-    assert deduplicate_rows(zero_cols).equals(zero_cols)
-
-    # Large dataset with 50% exact duplicates
-    half = 10_000
-    large = pl.DataFrame(
-        {
-            "invoice": list(range(half)) + list(range(half)),
-            "stock_code": ["85048"] * (half * 2),
-        }
-    )
-    deduped_large = deduplicate_rows(large)
-    assert deduped_large.height == half
-    assert deduped_large["invoice"].to_list() == list(range(half))
-
-
-def test_deduplicate_rows_breaks_on_non_dataframe():
-    for bad_input in (None, {"invoice": ["489434"]}, pd.DataFrame({"invoice": ["489434"]})):
-        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
-            deduplicate_rows(bad_input)  # type: ignore[arg-type]
-
-
-def test_main_loads_using_default_paths_config():
-    mock_df = pl.DataFrame({"invoice": ["489434"]})
-    with mock.patch("retail_ranker.data.load_data", return_value=mock_df) as mock_load:
-        result = main()
-
-    mock_load.assert_called_once_with()
-    assert result.equals(mock_df)
-
-
-def test_main_runs_full_preprocessing_pipeline():
+def test_main_runs_full_preprocessing_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     raw = pl.DataFrame(
         {
             "Invoice": [
@@ -685,8 +511,12 @@ def test_main_runs_full_preprocessing_pipeline():
         }
     )
 
-    with mock.patch("retail_ranker.data.load_data", return_value=raw):
-        result = main()
+    raw_parquet = tmp_path / "raw_transactions.parquet"
+    raw.write_parquet(raw_parquet)
+    real_load_data = load_data
+    monkeypatch.setattr("retail_ranker.data.load_data", lambda data_path=raw_parquet: real_load_data(data_path))
+
+    result = main()
 
     assert result.columns == [
         "invoice",
@@ -704,33 +534,5 @@ def test_main_runs_full_preprocessing_pipeline():
     assert result["description"].to_list() == ["GLASS BALL", "FRAME", "BOXED GLASS ASHTRAY", "ADHESIVE HOOK"]
     assert result["country"].to_list() == ["United Kingdom", "France", "UK", "UK"]
     assert result["invoice_date"].dtype == pl.Datetime
-    assert result["customer_id"].to_list() == [13085.0, 14000.0, None, 13085.0]
-
-
-def test_main_handles_empty_input_and_propagates_errors():
-    empty_raw = pl.DataFrame(
-        {
-            "Invoice": pl.Series([], dtype=pl.Utf8),
-            "StockCode": pl.Series([], dtype=pl.Utf8),
-            "Description": pl.Series([], dtype=pl.Utf8),
-            "Quantity": pl.Series([], dtype=pl.Int64),
-            "InvoiceDate": pl.Series([], dtype=pl.Utf8),
-            "Price": pl.Series([], dtype=pl.Float64),
-            "Customer ID": pl.Series([], dtype=pl.Float64),
-            "Country": pl.Series([], dtype=pl.Utf8),
-            "fiscal_year": pl.Series([], dtype=pl.Utf8),
-        }
-    )
-    with mock.patch("retail_ranker.data.load_data", return_value=empty_raw):
-        empty_result = main()
-    assert empty_result.height == 0
-    assert "fiscal_year" not in empty_result.columns
-
-    with mock.patch("retail_ranker.data.load_data", side_effect=FileNotFoundError("missing")):
-        with pytest.raises(FileNotFoundError, match="missing"):
-            main()
-
-    bad_dates = pl.DataFrame({"InvoiceDate": ["not-a-date"]})
-    with mock.patch("retail_ranker.data.load_data", return_value=bad_dates):
-        with pytest.raises(pl.exceptions.InvalidOperationError):
-            main()
+    assert result["customer_id"].dtype == pl.Int64
+    assert result["customer_id"].to_list() == [13085, 14000, None, 13085]

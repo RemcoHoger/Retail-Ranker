@@ -6,13 +6,13 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 import polars as pl
+from prometheus_client.parser import text_string_to_metric_families
 from pydantic import ValidationError
 import pytest
 import torch
 
 from configs.configs import APIConfig, PathsConfig
 from retail_ranker.api import create_app
-from retail_ranker.api.app import PREDICTED_SCORE, RANK_REQUESTS_TOTAL
 from retail_ranker.api.schemas import RankRequest
 from retail_ranker.api.serving import (
     CustomerHistoryStore,
@@ -373,6 +373,23 @@ def test_rank_candidates_truncates_history_longer_than_max_history_len(tmp_path:
 # ---------------------------------------------------------------------------
 
 
+def _get_prometheus_sample(
+    metrics_text: str,
+    sample_name: str,
+    *,
+    default: float | None = None,
+    **expected_labels: str,
+) -> float:
+    """Parse public ``/metrics`` text and return the value of a matching Prometheus sample."""
+    for family in text_string_to_metric_families(metrics_text):
+        for sample in family.samples:
+            if sample.name == sample_name and sample.labels == expected_labels:
+                return float(sample.value)
+    if default is not None:
+        return default
+    raise AssertionError(f"Metric sample {sample_name}{expected_labels} not found in /metrics output")
+
+
 def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Path):
     bundle_dir = _write_serving_bundle(tmp_path / "api_bundle")
 
@@ -400,9 +417,18 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
                         in initial_metrics
                     )
 
-            dcn_before = RANK_REQUESTS_TOTAL.labels(model_used="dcn", is_cold_start="false")._value.get()
-            pop_before = RANK_REQUESTS_TOTAL.labels(model_used="popularity", is_cold_start="true")._value.get()
-            dcn_hist_before = PREDICTED_SCORE.labels(model_used="dcn")._sum.get()
+            dcn_before = _get_prometheus_sample(
+                initial_metrics, "rank_requests_total", model_used="dcn", is_cold_start="false"
+            )
+            pop_before = _get_prometheus_sample(
+                initial_metrics, "rank_requests_total", model_used="popularity", is_cold_start="true"
+            )
+            dcn_hist_before = _get_prometheus_sample(
+                initial_metrics, "predicted_score_sum", default=0.0, model_used="dcn"
+            )
+            dcn_hist_count_before = _get_prometheus_sample(
+                initial_metrics, "predicted_score_count", default=0.0, model_used="dcn"
+            )
 
             # Returning customer -> DCN
             resp_dcn = client.post(
@@ -446,16 +472,27 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
             )
             assert bad_month.status_code == 422
 
-            # Custom and standard Prometheus metrics are exposed on /metrics.
+            # Custom and standard Prometheus metrics are exposed on /metrics and reflect exact deltas.
             metrics_resp = client.get("/metrics")
             assert metrics_resp.status_code == 200
             metrics_text = metrics_resp.text
             assert "rank_requests_total" in metrics_text
             assert "predicted_score_bucket" in metrics_text
             assert "http_request_duration_seconds" in metrics_text
-            assert RANK_REQUESTS_TOTAL.labels(model_used="dcn", is_cold_start="false")._value.get() == dcn_before + 1.0
             assert (
-                RANK_REQUESTS_TOTAL.labels(model_used="popularity", is_cold_start="true")._value.get()
+                _get_prometheus_sample(metrics_text, "rank_requests_total", model_used="dcn", is_cold_start="false")
+                == dcn_before + 1.0
+            )
+            assert (
+                _get_prometheus_sample(
+                    metrics_text, "rank_requests_total", model_used="popularity", is_cold_start="true"
+                )
                 == pop_before + 1.0
             )
-            assert PREDICTED_SCORE.labels(model_used="dcn")._sum.get() > dcn_hist_before
+            assert _get_prometheus_sample(
+                metrics_text, "predicted_score_count", model_used="dcn"
+            ) == dcn_hist_count_before + len(dcn_body["items"])
+            expected_dcn_score_sum = dcn_hist_before + sum(item["score"] for item in dcn_body["items"])
+            assert _get_prometheus_sample(metrics_text, "predicted_score_sum", model_used="dcn") == pytest.approx(
+                expected_dcn_score_sum
+            )

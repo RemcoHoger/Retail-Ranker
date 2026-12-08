@@ -30,7 +30,6 @@ import polars as pl
 import pytest
 import torch
 
-from configs.configs import PathsConfig
 from retail_ranker.features import (
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     GLOBAL_COUNTRY_KEY,
@@ -43,6 +42,7 @@ from retail_ranker.models import (
     DCNRanker,
     save_model_artifact,
 )
+from scripts.generate_synthetic_models import generate_synthetic_serving_bundle
 
 pytestmark = pytest.mark.docker
 
@@ -271,10 +271,8 @@ def test_container_env_overrides_read_only_mount_and_graceful_sigterm_shutdown(d
         assert "Application shutdown complete" in combined_logs
 
 
-def test_container_handles_concurrent_requests_within_resource_limits():
-    models_dir = REPO_ROOT / PathsConfig.models_dir
-    if not (models_dir / MODEL_ARTIFACT_FILENAME).is_file():
-        pytest.skip("Trained project artifacts are not present in models/")
+def test_container_handles_concurrent_requests_within_resource_limits(docker_bundle_dir: Path):
+    models_dir = generate_synthetic_serving_bundle(docker_bundle_dir / "models", seed=42)
 
     mappings = json.loads((models_dir / MAPPINGS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
     known_codes = list(mappings["item_to_idx"].keys())[:4]
@@ -332,15 +330,24 @@ def test_container_handles_concurrent_requests_within_resource_limits():
                 pop_results = [f.result() for f in pop_futures]
                 health_latencies = [f.result() for f in health_futures]
 
+            expected_dcn_items = dcn_results[0]["items"]
             for body in dcn_results:
                 assert body["model_used"] == "dcn"
                 assert body["is_cold_start"] is False
                 assert body["num_unknown_candidates"] == 1
+                scores = [item["score"] for item in body["items"]]
+                assert scores == sorted(scores, reverse=True)
+                assert all(0.0 < score < 1.0 for score in scores[:-1])
+                assert [item["rank"] for item in body["items"]] == list(range(1, len(known_codes) + 2))
                 assert body["items"][-1] == {"stock_code": "FAKE_SKU_999", "score": 0.0, "rank": len(known_codes) + 1}
+                assert body["items"] == expected_dcn_items
 
             for body in pop_results:
                 assert body["model_used"] == "popularity"
                 assert body["is_cold_start"] is True
+                pop_scores = [item["score"] for item in body["items"]]
+                assert pop_scores == sorted(pop_scores, reverse=True)
+                assert [item["rank"] for item in body["items"]] == list(range(1, len(known_codes) + 1))
 
             assert max(health_latencies) < 1.0
 

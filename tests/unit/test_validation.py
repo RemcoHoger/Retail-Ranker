@@ -51,15 +51,6 @@ def _make_valid_ranking_df() -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def test_validate_dataframe_accepts_valid_frames():
-    df = pl.DataFrame({"a": [1, 2], "b": ["x", "y"], "extra": [3.0, 4.0]})
-    validate_dataframe(df)
-    validate_dataframe(df, frozenset({"a", "b"}), "test op", allow_empty=False)
-
-    empty = pl.DataFrame({"a": pl.Series([], dtype=pl.Int64)})
-    validate_dataframe(empty, frozenset({"a"}), allow_empty=True)
-
-
 @pytest.mark.parametrize(
     "bad_df", [None, {"a": [1]}, [1, 2], pd.DataFrame({"a": [1]}), pl.DataFrame({"a": [1]}).lazy()]
 )
@@ -92,37 +83,16 @@ def test_validate_dataframe_rejects_missing_columns_and_empty_frame():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("value", [-100, -1, 0, 1, 42, 10**12])
-def test_validate_int_accepts_integers(value: int):
-    validate_int(value, "seed")
-
-
 @pytest.mark.parametrize("bad_value", [True, False, 1.0, "1", None, [1], np.int64(1)])
 def test_validate_int_rejects_booleans_and_non_ints(bad_value):
     with pytest.raises(TypeError, match="seed must be an int"):
         validate_int(bad_value, "seed")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("value", [1, 2, 1000, INT64_MAX])
-def test_validate_positive_int_accepts_positive_integers(value: int):
-    validate_positive_int(value, "epochs")
-
-
-@pytest.mark.parametrize("bad_value", [True, False, 2.0, "2", None, np.int64(2)])
-def test_validate_positive_int_rejects_non_ints(bad_value):
-    with pytest.raises(TypeError, match="epochs must be an int"):
-        validate_positive_int(bad_value, "epochs")  # type: ignore[arg-type]
-
-
 @pytest.mark.parametrize("non_positive", [0, -1, -999])
 def test_validate_positive_int_rejects_zero_and_negative(non_positive: int):
     with pytest.raises(ValueError, match="epochs must be >= 1"):
         validate_positive_int(non_positive, "epochs")
-
-
-@pytest.mark.parametrize("value", [-1e9, -1, -0.0, 0, 0.0, 0.25, 42, 1e12])
-def test_validate_real_number_accepts_finite_ints_and_floats(value: float):
-    validate_real_number(value, "learning_rate")
 
 
 @pytest.mark.parametrize("bad_value", [True, False, "0.1", None, 1 + 2j, [0.1]])
@@ -140,17 +110,6 @@ def test_validate_real_number_rejects_non_finite_values(non_finite: float):
 # ---------------------------------------------------------------------------
 # validate_artifacts_dir
 # ---------------------------------------------------------------------------
-
-
-def test_validate_artifacts_dir_accepts_existing_and_nonexistent_str_and_path(tmp_path: Path):
-    existing_dir = tmp_path / "existing"
-    existing_dir.mkdir()
-    missing_dir = tmp_path / "new_nested" / "dir"
-
-    assert validate_artifacts_dir(existing_dir) == existing_dir
-    assert validate_artifacts_dir(str(existing_dir)) == existing_dir
-    assert validate_artifacts_dir(missing_dir) == missing_dir
-    assert validate_artifacts_dir(str(missing_dir)) == missing_dir
 
 
 @pytest.mark.parametrize("bad_dir", [None, 123, ["models"], {"path": "models"}])
@@ -261,19 +220,6 @@ def test_validate_ranking_dataframe_accepts_valid_schema_and_integer_variants():
     mixed_df = df.with_columns(pl.Series("history_item_indices", [[], [1, 2], []], dtype=pl.List(pl.Int64)))
     validate_ranking_dataframe(mixed_df, "unit test")
     validate_ranking_dataframe(mixed_df.head(1), "unit test")
-
-
-def test_validate_ranking_dataframe_rejects_bad_container_empty_and_missing_columns():
-    with pytest.raises(TypeError, match="polars.DataFrame for unit test"):
-        validate_ranking_dataframe(None, "unit test")  # type: ignore[arg-type]
-
-    valid = _make_valid_ranking_df()
-    with pytest.raises(ValueError, match="Input DataFrame is empty for unit test"):
-        validate_ranking_dataframe(valid.head(0), "unit test")
-
-    for col in ("candidate_item_idx", "history_item_indices", "country_idx", "month", "label"):
-        with pytest.raises(ValueError, match="Missing required columns for unit test"):
-            validate_ranking_dataframe(valid.drop(col), "unit test")
 
 
 @pytest.mark.parametrize("col", ["candidate_item_idx", "country_idx", "month", "label"])

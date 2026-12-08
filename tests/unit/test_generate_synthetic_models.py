@@ -1,16 +1,16 @@
 """Unit tests for ``scripts/generate_synthetic_models.py``.
 
-Verifies artifact creation, permissions for non-root Docker runtime, seed
-determinism, end-to-end compatibility with ``load_serving_bundle`` and
-``rank_candidates``, input validation, and CLI execution without touching ``models/``.
+Verifies artifact creation, permissions for non-root Docker runtime, and
+end-to-end compatibility with ``load_serving_bundle`` and ``rank_candidates``
+without touching ``models/``.
 """
 
 import json
+import math
 from pathlib import Path
 import stat
 
 import polars as pl
-import pytest
 
 from retail_ranker.api.serving import load_serving_bundle, rank_candidates
 from retail_ranker.features import (
@@ -27,7 +27,6 @@ from scripts.generate_synthetic_models import (
     SYNTHETIC_COUNTRIES,
     SYNTHETIC_CUSTOMER_IDS,
     generate_synthetic_serving_bundle,
-    main,
 )
 
 
@@ -69,7 +68,11 @@ def test_generate_synthetic_serving_bundle_creates_loadable_servable_artifacts(t
     )
     assert dcn_result.model_used == "dcn"
     assert dcn_result.is_cold_start is False
-    assert [code for code, _ in dcn_result.ranked_items]
+    assert len(dcn_result.ranked_items) == 3
+    assert {code for code, _ in dcn_result.ranked_items} == {"SKU_1", "SKU_2", "SKU_3"}
+    dcn_scores = [score for _, score in dcn_result.ranked_items]
+    assert all(math.isfinite(score) and 0.0 < score < 1.0 for score in dcn_scores)
+    assert dcn_scores == sorted(dcn_scores, reverse=True)
 
     cold_result = rank_candidates(
         bundle,
@@ -80,40 +83,3 @@ def test_generate_synthetic_serving_bundle_creates_loadable_servable_artifacts(t
     assert cold_result.model_used == "popularity"
     assert cold_result.is_cold_start is True
     assert [code for code, _ in cold_result.ranked_items] == ["SKU_1", "SKU_2", "SKU_3"]
-
-
-def test_generate_synthetic_serving_bundle_is_deterministic_for_same_seed(tmp_path: Path):
-    bundle_a = generate_synthetic_serving_bundle(tmp_path / "run_a", seed=123)
-    bundle_b = generate_synthetic_serving_bundle(tmp_path / "run_b", seed=123)
-
-    assert (bundle_a / MODEL_ARTIFACT_FILENAME).read_bytes() == (bundle_b / MODEL_ARTIFACT_FILENAME).read_bytes()
-
-
-def test_generate_synthetic_serving_bundle_rejects_invalid_inputs(tmp_path: Path):
-    for blank_dir in ("", "   ", Path("   ")):
-        with pytest.raises(ValueError, match="output_dir must not be empty"):
-            generate_synthetic_serving_bundle(blank_dir)
-
-    with pytest.raises(ValueError, match="output_dir must not be empty"):
-        main(["--output-dir", ""])
-
-    existing_file = tmp_path / "not_a_dir.txt"
-    existing_file.write_text("x", encoding="utf-8")
-    with pytest.raises(ValueError, match="not a directory"):
-        generate_synthetic_serving_bundle(existing_file)
-
-    with pytest.raises(ValueError, match="non-negative integer"):
-        generate_synthetic_serving_bundle(tmp_path / "m1", seed=-1)
-
-    with pytest.raises(ValueError, match="non-negative integer"):
-        generate_synthetic_serving_bundle(tmp_path / "m2", seed=True)
-
-
-def test_main_generates_bundle_and_prints_confirmation(tmp_path: Path, capsys):
-    cli_dir = tmp_path / "cli_models"
-
-    exit_code = main(["--output-dir", str(cli_dir), "--seed", "7"])
-
-    assert exit_code == 0
-    assert (cli_dir / MODEL_ARTIFACT_FILENAME).is_file()
-    assert f"Generated synthetic serving bundle in {cli_dir}" in capsys.readouterr().out

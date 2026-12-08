@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 import torch
 
-from configs.configs import APIConfig, PathsConfig
+from configs.configs import APIConfig
 from retail_ranker.api import create_app
 from retail_ranker.features import (
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
@@ -23,6 +23,7 @@ from retail_ranker.models import (
     DCNRanker,
     save_model_artifact,
 )
+from scripts.generate_synthetic_models import generate_synthetic_serving_bundle
 
 
 def _create_temp_bundle(bundle_dir: Path) -> Path:
@@ -114,10 +115,8 @@ def test_end_to_end_api_serving_with_serialized_bundle(tmp_path: Path):
         assert 'predicted_score_bucket{le="1.0",model_used="popularity"}' in metrics_resp.text
 
 
-def test_end_to_end_api_serving_against_saved_project_models():
-    models_dir = Path(PathsConfig.models_dir)
-    if not (models_dir / MODEL_ARTIFACT_FILENAME).is_file():
-        pytest.skip("Trained project artifacts are not present in models/")
+def test_end_to_end_api_serving_with_synthetic_bundle_ordering_and_determinism(tmp_path: Path):
+    models_dir = generate_synthetic_serving_bundle(tmp_path / "models", seed=42)
 
     mappings = json.loads((models_dir / MAPPINGS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
     sample_candidates = list(mappings["item_to_idx"].keys())[:5]
@@ -135,21 +134,31 @@ def test_end_to_end_api_serving_against_saved_project_models():
     with TestClient(app) as client:
         assert client.get("/ready").status_code == 200
 
-        returning_resp = client.post(
-            "/v1/rank",
-            json={
-                "customer_id": returning_customer_id,
-                "country": sample_country,
-                "candidate_stock_codes": sample_candidates,
-                "top_k": 3,
-            },
-        )
+        returning_payload = {
+            "customer_id": returning_customer_id,
+            "country": sample_country,
+            "candidate_stock_codes": sample_candidates,
+            "top_k": 3,
+        }
+        returning_resp = client.post("/v1/rank", json=returning_payload)
         assert returning_resp.status_code == 200
         returning_data = returning_resp.json()
         assert returning_data["model_used"] == "dcn"
         assert returning_data["is_cold_start"] is False
         assert len(returning_data["items"]) == 3
-        assert all(0.0 < item["score"] < 1.0 for item in returning_data["items"])
+        assert [item["rank"] for item in returning_data["items"]] == [1, 2, 3]
+        dcn_scores = [item["score"] for item in returning_data["items"]]
+        assert all(0.0 < score < 1.0 for score in dcn_scores)
+        assert dcn_scores == sorted(dcn_scores, reverse=True)
+
+        # Identical requests against the same bundle must produce bit-identical deterministic rankings.
+        repeat_resp = client.post("/v1/rank", json=returning_payload)
+        assert repeat_resp.status_code == 200
+        repeat_data = repeat_resp.json()
+        assert repeat_data["items"] == returning_data["items"]
+        assert repeat_data["model_used"] == returning_data["model_used"]
+        assert repeat_data["is_cold_start"] == returning_data["is_cold_start"]
+        assert repeat_data["num_unknown_candidates"] == returning_data["num_unknown_candidates"]
 
         cold_resp = client.post(
             "/v1/rank",
@@ -159,6 +168,9 @@ def test_end_to_end_api_serving_against_saved_project_models():
         cold_data = cold_resp.json()
         assert cold_data["model_used"] == "popularity"
         assert cold_data["is_cold_start"] is True
+        cold_scores = [item["score"] for item in cold_data["items"]]
+        assert cold_scores == sorted(cold_scores, reverse=True)
+        assert [item["rank"] for item in cold_data["items"]] == list(range(1, len(sample_candidates) + 1))
 
         assert client.get("/metrics").status_code == 200
 

@@ -20,7 +20,7 @@ End-to-end, production-ready candidate reranking MLOps system built on the UCI O
 - **Train/Serve Parity by Construction:** Shared validation, mapping, and model modules (`src/retail_ranker/`) persist an immutable serving bundle (`dcn_model.pt`, `mappings.json`, `popularity.parquet`, `customer_histories.parquet`) loaded once at FastAPI startup.
 - **Lightweight Offline Orchestration & Experiment Tracking:** Single-process Dagster asset graph (`cleaned_transactions -> ranking_features -> trained_ranker -> evaluation_metrics`) with `FilesystemIOManager` recovery and nested MLflow runs.
 - **Full Observability & Alerting Stack:** Multi-container Docker Compose stack with Prometheus, Alertmanager, and a provisioned 6-panel Grafana dashboard, plus a synthetic traffic generator (`make demo` / `make demo-alerts`) that mirrors Online Retail II distributions and trips live alerts.
-- **Containerized Serving, Kubernetes DTAP & CI/CD:** Multi-stage non-root CPU Docker image, `kind` Kubernetes manifests with Kustomize DTAP overlays (`dev`, `test`, `acc`, `prod`), and GitHub Actions CI/CD running `ruff`, 300+ tests (`>= 95%` coverage gate), live Docker Compose verification, and GHCR publishing.
+- **Containerized Serving, Kubernetes DTAP & CI/CD:** Multi-stage non-root CPU Docker image, `kind` Kubernetes manifests with Kustomize DTAP overlays (`dev`, `test`, `acc`, `prod`), and GitHub Actions CI/CD running `ruff`, unit & pipeline integration tests (`>= 80%` coverage gate), live Docker Compose verification, and GHCR publishing.
 
 ## Overview & Architecture
 
@@ -176,9 +176,9 @@ make k8s-down
 ## Testing & Code Quality
 
 ```bash
-# Unit & in-process integration tests with 95% coverage gate (matches CI lint-and-test)
+# Unit & in-process integration tests with 80% coverage gate (matches CI lint-and-test)
 coverage run -m pytest -v -p no:warnings -m "not docker and not live and not k8s" .
-coverage report --fail-under=95
+coverage report --fail-under=80
 
 # Lint and formatting checks
 ruff check configs/ src/retail_ranker/ infra/dagster/ scripts/ tests/

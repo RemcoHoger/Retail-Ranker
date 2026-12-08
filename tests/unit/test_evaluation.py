@@ -386,21 +386,48 @@ def test_evaluate_ranking_models_exact_metrics_determinism_and_chunking_invarian
     assert dcn_model.training is True
 
 
-def test_evaluate_ranking_models_seed_determinism_and_mean_pooling():
+class _HistoryMatchingDCNRanker(DCNRanker):
+    """Deterministic DCNRanker scorer assigning ``+5 * sign`` when candidate matches history[0]."""
+
+    def __init__(self, config: DCNConfig, *, sign: float) -> None:
+        super().__init__(config)
+        self._sign = float(sign)
+
+    def forward(
+        self,
+        candidate_item_idx: torch.Tensor,
+        history_item_indices: torch.Tensor,
+        country_idx: torch.Tensor,
+        month: torch.Tensor,
+    ) -> torch.Tensor:
+        matches = (candidate_item_idx == history_item_indices[:, 0]).to(torch.float32)
+        return self._sign * (10.0 * matches - 5.0)
+
+    def score_candidate_pool(
+        self,
+        candidate_item_indices: torch.Tensor,
+        history_item_indices: torch.Tensor,
+        country_idx: torch.Tensor,
+        month: torch.Tensor,
+    ) -> torch.Tensor:
+        matches = (candidate_item_indices == history_item_indices[:, :1]).to(torch.float32)
+        return self._sign * (10.0 * matches - 5.0)
+
+
+def test_evaluate_ranking_models_seed_determinism_mean_pooling_and_discrimination():
     test_df, _, pop_ranker, mappings = _make_eval_fixture(num_items=12, num_countries=2)
-    mean_model = DCNRanker(
-        DCNConfig(
-            num_items=12,
-            num_countries=2,
-            item_emb_dim=4,
-            country_emb_dim=2,
-            month_emb_dim=2,
-            num_cross_layers=1,
-            mlp_hidden_dims=(6,),
-            dropout=0.0,
-            history_aggregation="mean",
-        )
+    mean_config = DCNConfig(
+        num_items=12,
+        num_countries=2,
+        item_emb_dim=4,
+        country_emb_dim=2,
+        month_emb_dim=2,
+        num_cross_layers=1,
+        mlp_hidden_dims=(6,),
+        dropout=0.0,
+        history_aggregation="mean",
     )
+    mean_model = DCNRanker(mean_config)
 
     run_a = evaluate_ranking_models(
         test_df, mean_model, pop_ranker, mappings, k=2, num_eval_negatives=3, max_history_len=3, seed=101
@@ -424,6 +451,43 @@ def test_evaluate_ranking_models_seed_determinism_and_mean_pooling():
             different_seed_seen = True
             break
     assert different_seed_seen is True
+
+    # Oracle vs. inverted scorer discrimination: positive always matches history[0], negative never does.
+    discrim_df = pl.DataFrame(
+        {
+            "candidate_item_idx": pl.Series([1, 2, 3, 4, 5, 6], dtype=pl.Int64),
+            "history_item_indices": pl.Series([[1], [2], [3], [4], [1], [2]], dtype=pl.List(pl.Int64)),
+            "country_idx": pl.Series([1, 2, 1, 2, 1, 2], dtype=pl.Int64),
+            "month": pl.Series([1, 2, 3, 4, 5, 6], dtype=pl.Int64),
+            "label": pl.Series([1, 1, 1, 1, 0, 0], dtype=pl.Int8),
+        }
+    )
+    oracle_metrics = evaluate_ranking_models(
+        discrim_df,
+        _HistoryMatchingDCNRanker(mean_config, sign=1.0),
+        pop_ranker,
+        mappings,
+        k=2,
+        num_eval_negatives=3,
+        max_history_len=2,
+        seed=42,
+    )
+    inverted_metrics = evaluate_ranking_models(
+        discrim_df,
+        _HistoryMatchingDCNRanker(mean_config, sign=-1.0),
+        pop_ranker,
+        mappings,
+        k=2,
+        num_eval_negatives=3,
+        max_history_len=2,
+        seed=42,
+    )
+    assert oracle_metrics["dcn"]["hit_rate_at_k"] == pytest.approx(1.0)
+    assert oracle_metrics["dcn"]["ndcg_at_k"] == pytest.approx(1.0)
+    assert inverted_metrics["dcn"]["hit_rate_at_k"] == pytest.approx(0.0)
+    assert inverted_metrics["dcn"]["ndcg_at_k"] == pytest.approx(0.0)
+    assert oracle_metrics["dcn"]["bce_loss"] < 0.05
+    assert inverted_metrics["dcn"]["bce_loss"] > 4.0
 
 
 def test_evaluate_ranking_models_rejects_invalid_inputs_and_vocab_mismatches():

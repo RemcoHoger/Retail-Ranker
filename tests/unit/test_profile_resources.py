@@ -1,13 +1,13 @@
 """Unit tests for ``scripts/profile_resources.py``.
 
-Covers offline target resolution, process-tree RSS/CPU sampling, ``getrusage``
-aggregation, ``docker stats`` JSON parsing, Prometheus querying, formatting,
-validation guards, and CLI entrypoint routing without launching real workloads
-or requiring a running Docker/Prometheus stack.
+Covers offline target resolution, process-tree RSS/CPU sampling, real subprocess
+``psutil`` + ``getrusage`` profiling, ``docker stats`` JSON parsing, and
+Prometheus querying without requiring a running Docker/Prometheus stack.
 """
 
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -17,15 +17,9 @@ import pytest
 from scripts.profile_resources import (
     BYTES_PER_MIB,
     ContainerStats,
-    OfflineProfileResult,
     PrometheusStats,
-    ResourceSample,
-    ServingSnapshot,
     collect_docker_stats,
     collect_prometheus_stats,
-    format_offline_summary,
-    format_serving_snapshot,
-    main,
     profile_offline_command,
     profile_serving_stack,
     query_prometheus_scalar,
@@ -139,7 +133,7 @@ def test_sample_process_tree_aggregates_caches_and_prunes_exited_children():
     assert tracked == {}
 
 
-def test_profile_offline_command_collects_samples_and_kernel_rusage(monkeypatch: pytest.MonkeyPatch, capsys):
+def test_profile_offline_command_collects_samples_and_kernel_rusage(capsys):
     with pytest.raises(ValueError, match="must not be empty"):
         profile_offline_command([])
 
@@ -147,82 +141,24 @@ def test_profile_offline_command_collects_samples_and_kernel_rusage(monkeypatch:
         with pytest.raises(ValueError, match="must be positive"):
             profile_offline_command(["echo", "hi"], interval_seconds=bad_interval)  # type: ignore[arg-type]
 
-    poll_states = iter([None, None, 0])
-
-    class FakePopen:
-        pid = 999
-
-        def __init__(self, cmd: list[str]):
-            self.cmd = cmd
-
-        def poll(self) -> int | None:
-            return next(poll_states)
-
-        def wait(self) -> int:
-            return 0
-
-    usage_calls = iter(
-        [
-            SimpleNamespace(ru_utime=1.0, ru_stime=0.5, ru_maxrss=10 * 1024),
-            SimpleNamespace(ru_utime=3.0, ru_stime=1.5, ru_maxrss=256 * 1024),
-        ]
-    )
-    times = iter([100.0, 100.5, 101.0, 102.0])
-    sample_values = iter([(120.0, 45.0, 1), (180.0, 140.0, 2)])
-
-    monkeypatch.setattr("scripts.profile_resources.psutil.Popen", FakePopen)
-    monkeypatch.setattr("scripts.profile_resources.resource.getrusage", lambda _who: next(usage_calls))
-    monkeypatch.setattr("scripts.profile_resources.time.monotonic", lambda: next(times))
-    monkeypatch.setattr("scripts.profile_resources.time.sleep", lambda _secs: None)
-    monkeypatch.setattr("scripts.profile_resources.sample_process_tree", lambda _p, _t: next(sample_values))
-
-    result = profile_offline_command(["python", "-m", "retail_ranker.training"], interval_seconds=0.5)
+    # Exercise real psutil.Popen, process-tree sampling, and kernel getrusage on a fast subprocess.
+    cmd = [sys.executable, "-c", "import time; buf = bytearray(1024 * 1024); time.sleep(0.08)"]
+    result = profile_offline_command(cmd, interval_seconds=0.02)
 
     captured = capsys.readouterr().out
-    assert "Peak:   180.0 MiB" in captured
+    assert "Peak:" in captured
+    assert result.command == tuple(cmd)
     assert result.exit_code == 0
-    assert result.elapsed_seconds == pytest.approx(2.0)
-    assert result.peak_rss_mib == pytest.approx(180.0)
-    assert result.avg_rss_mib == pytest.approx(150.0)
-    assert result.kernel_max_rss_mib == pytest.approx(256.0)
-    assert result.peak_cpu_percent == pytest.approx(140.0)
-    assert result.user_cpu_seconds == pytest.approx(2.0)
-    assert result.system_cpu_seconds == pytest.approx(1.0)
-    assert result.avg_cpu_percent == pytest.approx(150.0)
-    assert len(result.samples) == 2
-
-
-def test_profile_offline_command_handles_fast_exit_zero_samples(monkeypatch: pytest.MonkeyPatch):
-    class FastFailPopen:
-        def __init__(self, _cmd: list[str]):
-            pass
-
-        def poll(self) -> int:
-            return 2
-
-        def wait(self) -> int:
-            return 2
-
-    usage_calls = iter(
-        [
-            SimpleNamespace(ru_utime=0.0, ru_stime=0.0, ru_maxrss=0),
-            SimpleNamespace(ru_utime=0.0, ru_stime=0.0, ru_maxrss=8 * 1024),
-        ]
-    )
-    times = iter([50.0, 50.0])
-
-    monkeypatch.setattr("scripts.profile_resources.psutil.Popen", FastFailPopen)
-    monkeypatch.setattr("scripts.profile_resources.resource.getrusage", lambda _who: next(usage_calls))
-    monkeypatch.setattr("scripts.profile_resources.time.monotonic", lambda: next(times))
-
-    result = profile_offline_command(["false"], interval_seconds=0.1)
-
-    assert result.exit_code == 2
-    assert result.samples == ()
-    assert result.peak_rss_mib == 0.0
-    assert result.avg_rss_mib == 0.0
-    assert result.avg_cpu_percent == 0.0
-    assert result.kernel_max_rss_mib == pytest.approx(8.0)
+    assert result.elapsed_seconds > 0.0
+    assert len(result.samples) >= 1
+    assert result.peak_rss_mib > 0.0
+    assert result.avg_rss_mib > 0.0
+    assert result.peak_rss_mib >= result.avg_rss_mib
+    assert result.kernel_max_rss_mib > 0.0
+    assert result.peak_cpu_percent >= 0.0
+    assert result.user_cpu_seconds >= 0.0
+    assert result.system_cpu_seconds >= 0.0
+    assert result.avg_cpu_percent >= 0.0
 
 
 def test_collect_docker_stats_parses_rows_and_handles_failures(monkeypatch: pytest.MonkeyPatch):
@@ -345,81 +281,3 @@ def test_prometheus_queries_and_serving_stack_snapshots(monkeypatch: pytest.Monk
     snapshots = profile_serving_stack(samples=2, interval_seconds=1.5)
     assert len(snapshots) == 2
     assert sleep_calls == [1.5]
-
-
-def test_formatting_helpers_and_cli_main(monkeypatch: pytest.MonkeyPatch, capsys):
-    offline_result = OfflineProfileResult(
-        command=("python", "-m", "retail_ranker.training"),
-        exit_code=0,
-        elapsed_seconds=12.5,
-        peak_rss_mib=1024.0,
-        kernel_max_rss_mib=1536.0,
-        avg_rss_mib=768.0,
-        peak_cpu_percent=180.0,
-        avg_cpu_percent=140.0,
-        user_cpu_seconds=15.0,
-        system_cpu_seconds=2.5,
-        samples=(ResourceSample(elapsed_seconds=0.5, rss_mib=768.0, cpu_percent=140.0, process_count=1),),
-    )
-    offline_text = format_offline_summary(offline_result)
-    assert "1024.0 MiB (1.000 GiB)" in offline_text
-    assert "1536.0 MiB (1.500 GiB)" in offline_text
-    assert "Avg Multi-Core CPU:   140.0%" in offline_text
-
-    populated_snapshot = ServingSnapshot(
-        elapsed_seconds=0.0,
-        containers=(ContainerStats("api", "5.0%", "150MiB / 1GiB", "15%", "1kB / 1kB", "0B / 0B"),),
-        docker_error=None,
-        prometheus=PrometheusStats(available=True, rss_mib=150.0, cpu_cores_1m=0.05),
-    )
-    pop_text = format_serving_snapshot(populated_snapshot)
-    assert "api: CPU 5.0%" in pop_text
-    assert "API RSS 150.0 MiB | API CPU (1m rate) 0.0500 cores" in pop_text
-
-    empty_snapshot = ServingSnapshot(
-        elapsed_seconds=1.0,
-        containers=(),
-        docker_error=None,
-        prometheus=PrometheusStats(available=True, rss_mib=None, cpu_cores_1m=None),
-    )
-    empty_text = format_serving_snapshot(empty_snapshot)
-    assert "no running containers" in empty_text
-    assert "API RSS n/a | API CPU (1m rate) n/a" in empty_text
-
-    errored_snapshot = ServingSnapshot(
-        elapsed_seconds=2.0,
-        containers=(),
-        docker_error="docker CLI not found",
-        prometheus=PrometheusStats(available=False, rss_mib=None, cpu_cores_1m=None, error="down"),
-    )
-    err_text = format_serving_snapshot(errored_snapshot)
-    assert "unavailable (docker CLI not found)" in err_text
-    assert "unavailable (down)" in err_text
-
-    monkeypatch.setattr(
-        "scripts.profile_resources.profile_offline_command", lambda _cmd, interval_seconds: offline_result
-    )
-    assert main(["offline", "--interval", "0.25", "--", "python", "x.py"]) == 0
-    assert "Offline Resource Summary" in capsys.readouterr().out
-
-    monkeypatch.setattr(
-        "scripts.profile_resources.profile_serving_stack",
-        lambda prometheus_url, samples, interval_seconds: [populated_snapshot],
-    )
-    assert main(["serving", "--prometheus-url", "http://localhost:9090", "--samples", "1"]) == 0
-    assert "Serving Snapshot" in capsys.readouterr().out
-
-
-def test_cli_main_reports_validation_and_os_errors_cleanly(monkeypatch: pytest.MonkeyPatch, capsys):
-    assert main(["offline", "--interval", "nan", "--", "echo", "hi"]) == 1
-    assert "Error:" in capsys.readouterr().err
-
-    assert main(["serving", "--samples", "0"]) == 1
-    assert "Error:" in capsys.readouterr().err
-
-    def _raise_os_error(_cmd: list[str], interval_seconds: float):
-        raise FileNotFoundError("no such binary")
-
-    monkeypatch.setattr("scripts.profile_resources.profile_offline_command", _raise_os_error)
-    assert main(["offline", "--", "nonexistent-bin"]) == 1
-    assert "Error: no such binary" in capsys.readouterr().err

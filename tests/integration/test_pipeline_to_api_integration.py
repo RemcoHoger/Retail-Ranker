@@ -6,11 +6,14 @@ logging and artifact persistence) -> ``retail_ranker.api.create_app`` -> HTTP
 requests via ``TestClient``.
 """
 
+import json
+import math
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 import mlflow
 import polars as pl
+import pytest
 
 from configs.configs import APIConfig
 from retail_ranker.api import create_app
@@ -209,17 +212,47 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         ):
             assert (artifacts_dir / filename).is_file(), f"Missing persisted artifact: {filename}"
 
+        persisted_metrics = json.loads((artifacts_dir / METRICS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
+        assert set(persisted_metrics.keys()) == {"dcn", "popularity"}
+        for model_key in ("dcn", "popularity"):
+            for metric_key in ("hit_rate_at_k", "ndcg_at_k"):
+                value = persisted_metrics[model_key][metric_key]
+                assert math.isfinite(value) and 0.0 <= value <= 1.0
+        assert math.isfinite(persisted_metrics["dcn"]["bce_loss"]) and persisted_metrics["dcn"]["bce_loss"] >= 0.0
+
         run_id = train_result["mlflow_run_id"]
         assert run_id is not None
         mlflow_client = mlflow.tracking.MlflowClient(tracking_uri=mlflow_uri)
         parent_run = mlflow_client.get_run(run_id)
+        assert parent_run.data.metrics["hit_rate_lift_at_k"] == pytest.approx(
+            persisted_metrics["dcn"]["hit_rate_at_k"] - persisted_metrics["popularity"]["hit_rate_at_k"]
+        )
+        assert parent_run.data.metrics["ndcg_lift_at_k"] == pytest.approx(
+            persisted_metrics["dcn"]["ndcg_at_k"] - persisted_metrics["popularity"]["ndcg_at_k"]
+        )
+        parent_artifact_names = {a.path for a in mlflow_client.list_artifacts(run_id)}
+        assert {METRICS_ARTIFACT_FILENAME, MAPPINGS_ARTIFACT_FILENAME, CUSTOMER_HISTORIES_ARTIFACT_FILENAME}.issubset(
+            parent_artifact_names
+        )
+
         child_runs = mlflow_client.search_runs(
             experiment_ids=[parent_run.info.experiment_id],
             filter_string=f"tags.mlflow.parentRunId = '{run_id}'",
         )
         child_names = {r.info.run_name: r for r in child_runs}
         assert set(child_names.keys()) == {"dcn-ranker", "popularity-baseline"}
-        assert child_names["dcn-ranker"].data.params["context_dropout"] == "0.1"
+        dcn_run = child_names["dcn-ranker"]
+        assert dcn_run.data.params["context_dropout"] == "0.1"
+        assert dcn_run.data.metrics["hit_rate_at_k"] == pytest.approx(persisted_metrics["dcn"]["hit_rate_at_k"])
+        assert dcn_run.data.metrics["ndcg_at_k"] == pytest.approx(persisted_metrics["dcn"]["ndcg_at_k"])
+        assert dcn_run.data.metrics["bce_loss"] == pytest.approx(persisted_metrics["dcn"]["bce_loss"])
+        assert math.isfinite(dcn_run.data.metrics["train_loss"]) and dcn_run.data.metrics["train_loss"] >= 0.0
+        assert MODEL_ARTIFACT_FILENAME in {a.path for a in mlflow_client.list_artifacts(dcn_run.info.run_id)}
+
+        pop_run = child_names["popularity-baseline"]
+        assert pop_run.data.metrics["hit_rate_at_k"] == pytest.approx(persisted_metrics["popularity"]["hit_rate_at_k"])
+        assert pop_run.data.metrics["ndcg_at_k"] == pytest.approx(persisted_metrics["popularity"]["ndcg_at_k"])
+        assert POPULARITY_ARTIFACT_FILENAME in {a.path for a in mlflow_client.list_artifacts(pop_run.info.run_id)}
     finally:
         mlflow.set_tracking_uri(previous_tracking_uri)
 
@@ -244,8 +277,11 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         assert dcn_body["model_used"] == "dcn"
         assert dcn_body["is_cold_start"] is False
         assert dcn_body["num_unknown_candidates"] == 1
+        assert [item["rank"] for item in dcn_body["items"]] == [1, 2, 3, 4]
+        dcn_scores = [item["score"] for item in dcn_body["items"]]
+        assert dcn_scores == sorted(dcn_scores, reverse=True)
         assert dcn_body["items"][-1] == {"stock_code": "UNSEEN_SKU", "score": 0.0, "rank": 4}
-        assert all(0.0 < item["score"] < 1.0 for item in dcn_body["items"][:-1])
+        assert all(0.0 < score < 1.0 for score in dcn_scores[:-1])
 
         # Missing country and month still serve cleanly in-distribution.
         missing_ctx_resp = client.post(
@@ -265,6 +301,9 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         assert cold_body["model_used"] == "popularity"
         assert cold_body["is_cold_start"] is True
         assert cold_body["items"][0]["stock_code"] == "SKU_1"
+        cold_scores = [item["score"] for item in cold_body["items"]]
+        assert cold_scores == sorted(cold_scores, reverse=True)
+        assert [item["rank"] for item in cold_body["items"]] == [1, 2, 3]
 
         metrics_resp = client.get("/metrics")
         assert metrics_resp.status_code == 200
