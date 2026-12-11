@@ -96,7 +96,7 @@ ALERT_DEMO_COLD_START_RATIO = 0.85
 ALERT_DEMO_REQUESTS_PER_SECOND = 8.0
 ALERT_DEMO_MIN_CANDIDATES = 20
 ALERT_DEMO_MAX_CANDIDATES = 100
-ALERT_DEMO_OOV_ITEM_PROBABILITY = 0.15
+ALERT_DEMO_OOV_ITEM_PROBABILITY = 0.25
 
 GRAFANA_DASHBOARD_URL = "http://localhost:3000/d/retail-ranker-overview"
 PROMETHEUS_ALERTS_URL = "http://localhost:9090/alerts"
@@ -369,8 +369,9 @@ def build_random_rank_payload(
             request (either anonymous or a synthetic unseen customer ID).
         min_candidates: Minimum number of candidate stock codes to sample.
         max_candidates: Maximum number of candidate stock codes to sample.
-        oov_item_probability: Probability of replacing one candidate with a
-            synthetic unseen stock code when at least two candidates are present.
+        oov_item_probability: Per-candidate probability of replacing each
+            candidate after the first with a synthetic unseen stock code when at
+            least two candidates are present (keeping at least one known item).
 
     Returns:
         Dictionary matching ``retail_ranker.api.schemas.RankRequest``.
@@ -397,8 +398,12 @@ def build_random_rank_payload(
         candidate_count,
         rng,
     )
-    if len(candidates) >= 2 and rng.random() < validated_oov_prob:
-        candidates[-1] = f"{SYNTHETIC_OOV_SKU_PREFIX}{rng.randint(SYNTHETIC_OOV_SKU_MIN, SYNTHETIC_OOV_SKU_MAX)}"
+    if len(candidates) >= 2 and validated_oov_prob > 0.0:
+        oov_indices = [idx for idx in range(1, len(candidates)) if rng.random() < validated_oov_prob]
+        if oov_indices:
+            oov_ids = rng.sample(range(SYNTHETIC_OOV_SKU_MIN, SYNTHETIC_OOV_SKU_MAX + 1), k=len(oov_indices))
+            for idx, oov_id in zip(oov_indices, oov_ids, strict=True):
+                candidates[idx] = f"{SYNTHETIC_OOV_SKU_PREFIX}{oov_id}"
 
     payload: dict[str, Any] = {
         "candidate_stock_codes": candidates,
@@ -670,8 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--trigger-alerts",
         action="store_true",
         help=(
-            "Burst high-cold-start traffic (85%% cold-start at 8 req/s with larger candidate pools) "
-            "to fire the HighColdStartFallbackRatio Prometheus alert."
+            "Burst high-cold-start and high-OOV traffic (85%% cold-start, 25%% per-candidate OOV at 8 req/s) "
+            "to fire the HighColdStartFallbackRatio and HighUnknownItemRatio Prometheus alerts."
         ),
     )
     parser.add_argument(
@@ -692,7 +697,8 @@ def main(argv: list[str] | None = None) -> int:
         mode_label = "ALERT-TRIGGER" if args.trigger_alerts else "synthetic Online Retail II"
         print(
             f"Starting {mode_label} demo traffic against {args.api_url} for {settings.duration_seconds:.0f}s "
-            f"at {settings.requests_per_second:.1f} req/s (cold-start ratio: {settings.cold_start_ratio:.0%})..."
+            f"at {settings.requests_per_second:.1f} req/s "
+            f"(cold-start ratio: {settings.cold_start_ratio:.0%}, oov ratio: {settings.oov_item_probability:.0%})..."
         )
         print(f"Open Grafana dashboard: {GRAFANA_DASHBOARD_URL}")
         if args.trigger_alerts:

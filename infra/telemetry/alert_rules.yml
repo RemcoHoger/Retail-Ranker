@@ -60,3 +60,22 @@ groups:
           description: >-
             The latest offline evaluation showed DCN did not outperform the
             Popularity baseline on NDCG@K, so auto serving is routed to PopularityRanker.
+
+      - alert: HighUnknownItemRatio
+        expr: |
+          (
+            sum(rate(rank_candidates_total{status="unknown"}[5m]))
+            /
+            clamp_min(sum(rate(rank_candidates_total[5m])), 1e-9)
+          ) > 0.1
+          and sum(increase(rank_candidates_total[5m])) >= 20
+        for: 15s
+        labels:
+          severity: warning
+          service: retail-ranker-api
+        annotations:
+          summary: "Unknown candidate item ratio exceeds 10%"
+          description: >-
+            Over 10% of recently ranked candidate stock codes were absent from
+            the model catalog (scored as 0.0); consider retraining to include
+            newly added products.

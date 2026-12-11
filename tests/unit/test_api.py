@@ -416,6 +416,11 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
                         f'rank_requests_total{{is_cold_start="{is_cold_start}",model_used="{model_used}"}}'
                         in initial_metrics
                     )
+            for candidate_status in ("known", "unknown"):
+                assert f'rank_candidates_total{{status="{candidate_status}"}}' in initial_metrics
+
+            known_before = _get_prometheus_sample(initial_metrics, "rank_candidates_total", status="known")
+            unknown_before = _get_prometheus_sample(initial_metrics, "rank_candidates_total", status="unknown")
 
             dcn_before = _get_prometheus_sample(
                 initial_metrics, "rank_requests_total", model_used="dcn", is_cold_start="false"
@@ -495,6 +500,10 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
             expected_dcn_score_sum = dcn_hist_before + sum(item["score"] for item in dcn_body["items"])
             assert _get_prometheus_sample(metrics_text, "predicted_score_sum", model_used="dcn") == pytest.approx(
                 expected_dcn_score_sum
+            )
+            assert _get_prometheus_sample(metrics_text, "rank_candidates_total", status="known") == known_before + 4.0
+            assert (
+                _get_prometheus_sample(metrics_text, "rank_candidates_total", status="unknown") == unknown_before + 1.0
             )
             assert _get_prometheus_sample(metrics_text, "serving_dcn_promoted") == 1.0
 

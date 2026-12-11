@@ -55,6 +55,14 @@ SERVING_DCN_PROMOTED = Gauge(
     "1 when DCN passed the offline promotion gate for auto mode, 0 when demoted to Popularity.",
 )
 
+RANK_CANDIDATES_TOTAL = Counter(
+    "rank_candidates_total",
+    "Total number of candidate items scored, split by catalog membership.",
+    labelnames=("status",),
+)
+for _candidate_status in ("known", "unknown"):
+    RANK_CANDIDATES_TOTAL.labels(status=_candidate_status)
+
 
 def _get_bundle(request: Request) -> ServingBundle:
     """Retrieve the warmed ``ServingBundle`` from app state or fail with 503."""
@@ -131,6 +139,8 @@ def create_app(config: APIConfig | None = None, *, warm_cache: bool = True) -> F
             model_used=result.model_used,
             is_cold_start=str(result.is_cold_start).lower(),
         ).inc()
+        RANK_CANDIDATES_TOTAL.labels(status="known").inc(result.num_candidates - result.num_unknown_candidates)
+        RANK_CANDIDATES_TOTAL.labels(status="unknown").inc(result.num_unknown_candidates)
         score_histogram = PREDICTED_SCORE.labels(model_used=result.model_used)
         for _, score in result.ranked_items:
             score_histogram.observe(score)

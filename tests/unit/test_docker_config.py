@@ -131,3 +131,10 @@ def test_alert_rules_include_promotion_demotion_warning():
     assert demoted_rule["for"] == "15s"
     assert demoted_rule["labels"]["severity"] == "warning"
     assert 'serving_dcn_promoted{job="retail-ranker-api"} == 0' in demoted_rule["expr"]
+
+    unknown_rule = next(r for r in rules if r["alert"] == "HighUnknownItemRatio")
+    assert unknown_rule["for"] == "15s"
+    assert unknown_rule["labels"]["severity"] == "warning"
+    unknown_expr = " ".join(unknown_rule["expr"].split())
+    assert 'rank_candidates_total{status="unknown"}' in unknown_expr
+    assert "clamp_min" in unknown_expr

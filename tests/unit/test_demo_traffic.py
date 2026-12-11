@@ -171,7 +171,30 @@ def test_build_random_rank_payload_follows_distributions_cold_start_and_oov():
         max_candidates=5,
         oov_item_probability=1.0,
     )
-    assert oov_payload["candidate_stock_codes"][-1].startswith(SYNTHETIC_OOV_SKU_PREFIX)
+    oov_codes = oov_payload["candidate_stock_codes"]
+    assert not oov_codes[0].startswith(SYNTHETIC_OOV_SKU_PREFIX)
+    assert all(code.startswith(SYNTHETIC_OOV_SKU_PREFIX) for code in oov_codes[1:])
+    assert len(set(oov_codes)) == len(oov_codes)
+
+    def _sample_oov_fraction(probability: float, seed: int) -> float:
+        sample_rng = random.Random(seed)
+        samples = [
+            build_random_rank_payload(
+                catalog,
+                sample_rng,
+                cold_start_ratio=0.0,
+                min_candidates=5,
+                max_candidates=5,
+                oov_item_probability=probability,
+            )["candidate_stock_codes"]
+            for _ in range(100)
+        ]
+        unknown = sum(code.startswith(SYNTHETIC_OOV_SKU_PREFIX) for codes in samples for code in codes)
+        total = sum(len(codes) for codes in samples)
+        return unknown / total
+
+    assert _sample_oov_fraction(ALERT_DEMO_OOV_ITEM_PROBABILITY, seed=7) > 0.10
+    assert _sample_oov_fraction(DEFAULT_OOV_ITEM_PROBABILITY, seed=7) < 0.10
 
     rng = random.Random(99)
     cold_samples = [

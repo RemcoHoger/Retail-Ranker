@@ -111,6 +111,8 @@ def test_end_to_end_api_serving_with_serialized_bundle(tmp_path: Path):
         assert metrics_resp.status_code == 200
         assert 'rank_requests_total{is_cold_start="false",model_used="dcn"}' in metrics_resp.text
         assert 'rank_requests_total{is_cold_start="true",model_used="popularity"}' in metrics_resp.text
+        assert 'rank_candidates_total{status="known"}' in metrics_resp.text
+        assert 'rank_candidates_total{status="unknown"}' in metrics_resp.text
         assert 'predicted_score_bucket{le="0.5",model_used="dcn"}' in metrics_resp.text
         assert 'predicted_score_bucket{le="1.0",model_used="popularity"}' in metrics_resp.text
 

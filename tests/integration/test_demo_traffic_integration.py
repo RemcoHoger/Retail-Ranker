@@ -12,7 +12,12 @@ from fastapi.testclient import TestClient
 
 from configs.configs import APIConfig
 from retail_ranker.api import create_app
-from scripts.demo_traffic import ALERT_DEMO_COLD_START_RATIO, load_demo_catalog, run_demo_traffic
+from scripts.demo_traffic import (
+    ALERT_DEMO_COLD_START_RATIO,
+    ALERT_DEMO_OOV_ITEM_PROBABILITY,
+    load_demo_catalog,
+    run_demo_traffic,
+)
 from scripts.generate_synthetic_models import generate_synthetic_serving_bundle
 
 
@@ -95,6 +100,8 @@ def test_demo_traffic_alert_mode_exceeds_cold_start_threshold_against_real_fasta
         before_metrics = client.get("/metrics").text
         cold_before = _extract_counter_sum(before_metrics, "rank_requests_total", is_cold_start="true")
         total_before = _extract_counter_sum(before_metrics, "rank_requests_total")
+        unknown_candidates_before = _extract_counter_sum(before_metrics, "rank_candidates_total", status="unknown")
+        total_candidates_before = _extract_counter_sum(before_metrics, "rank_candidates_total")
 
         clock = _SteppingClock(step_on_call=0.005)
         summary = run_demo_traffic(
@@ -104,7 +111,7 @@ def test_demo_traffic_alert_mode_exceeds_cold_start_threshold_against_real_fasta
             cold_start_ratio=ALERT_DEMO_COLD_START_RATIO,
             min_candidates=3,
             max_candidates=6,
-            oov_item_probability=0.15,
+            oov_item_probability=ALERT_DEMO_OOV_ITEM_PROBABILITY,
             seed=123,
             client=client,
             clock=clock,
@@ -117,6 +124,12 @@ def test_demo_traffic_alert_mode_exceeds_cold_start_threshold_against_real_fasta
         after_metrics = client.get("/metrics").text
         cold_delta = _extract_counter_sum(after_metrics, "rank_requests_total", is_cold_start="true") - cold_before
         total_delta = _extract_counter_sum(after_metrics, "rank_requests_total") - total_before
+        unknown_candidates_delta = (
+            _extract_counter_sum(after_metrics, "rank_candidates_total", status="unknown") - unknown_candidates_before
+        )
+        total_candidates_delta = _extract_counter_sum(after_metrics, "rank_candidates_total") - total_candidates_before
 
         assert total_delta == float(summary.succeeded_requests)
         assert cold_delta / total_delta > 0.5
+        assert total_candidates_delta >= 20
+        assert unknown_candidates_delta / total_candidates_delta > 0.1
