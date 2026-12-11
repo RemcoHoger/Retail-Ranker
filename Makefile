@@ -6,6 +6,11 @@ test:
 format:
 	ruff format . --line-length 120
 
+.PHONY: data
+data:
+	python -m scripts.download_dataset
+	python -m scripts.xlsx_to_parquet
+
 .PHONY: serve
 serve:
 	uvicorn retail_ranker.api.app:create_app --factory --host 0.0.0.0 --port 8000
