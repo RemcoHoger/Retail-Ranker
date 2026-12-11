@@ -21,6 +21,7 @@ import polars as pl
 import pytest
 import torch
 
+from retail_ranker.evaluation import PromotionDecision
 from retail_ranker.features import (
     CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     GLOBAL_COUNTRY_KEY,
@@ -37,6 +38,7 @@ from retail_ranker.models import (
 from retail_ranker.training import (
     METRICS_ARTIFACT_FILENAME,
     PARENT_RUN_NAME,
+    PROMOTION_ARTIFACT_FILENAME,
     _apply_context_dropout,
     _compute_parent_lift_metrics,
     _persist_run_artifacts,
@@ -512,6 +514,32 @@ def test_log_experiment_to_mlflow_logs_nested_runs_params_metrics_and_artifacts(
     assert custom_rec["metrics"] == {}
     assert custom_rec["artifacts"] == []
 
+    # Optional PromotionDecision attaches quality-gate tags to parent run.
+    promoted_mlflow = _make_mock_mlflow()
+    decision = PromotionDecision(
+        champion_model="popularity",
+        dcn_promoted=False,
+        metric_name="ndcg_at_k",
+        dcn_score=0.1,
+        popularity_score=0.3,
+        lift=-0.2,
+        min_lift=0.0,
+    )
+    with mock.patch("retail_ranker.training.mlflow", promoted_mlflow):
+        log_experiment_to_mlflow(
+            config=cfg,
+            training_params={"epochs": 1},
+            training_history={"train_loss": [0.5]},
+            metrics=metrics,
+            promotion=decision,
+        )
+    assert promoted_mlflow._runs_by_name[PARENT_RUN_NAME]["tags"] == {
+        "run_role": "pipeline",
+        "champion_model": "popularity",
+        "dcn_promoted": "false",
+        "quality_gate": "demoted",
+    }
+
 
 # ---------------------------------------------------------------------------
 # _persist_run_artifacts
@@ -628,6 +656,7 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
     assert {p.name for p in result["artifact_paths"]} == {
         MODEL_ARTIFACT_FILENAME,
         METRICS_ARTIFACT_FILENAME,
+        PROMOTION_ARTIFACT_FILENAME,
         POPULARITY_ARTIFACT_FILENAME,
         MAPPINGS_ARTIFACT_FILENAME,
         CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
@@ -641,12 +670,18 @@ def test_main_computes_features_when_none_and_logs_nested_mlflow_runs(tmp_path: 
     ]
     # Verify exact per-run routing in main(): parent vs dcn-ranker vs popularity-baseline.
     parent_rec = mock_mlflow._runs_by_name[PARENT_RUN_NAME]
-    assert parent_rec["tags"] == {"run_role": "pipeline"}
+    assert parent_rec["tags"] == {
+        "run_role": "pipeline",
+        "champion_model": "dcn",
+        "dcn_promoted": "true",
+        "quality_gate": "passed",
+    }
     assert parent_rec["params"] == {"eval_k": 2, "num_eval_negatives": 2, "max_history_len": 3, "seed": 42}
     assert parent_rec["metrics"] == {"hit_rate_lift_at_k": pytest.approx(0.3), "ndcg_lift_at_k": pytest.approx(0.2)}
     assert parent_rec["step_metrics"] == []
     assert {Path(p).name for p in parent_rec["artifacts"]} == {
         METRICS_ARTIFACT_FILENAME,
+        PROMOTION_ARTIFACT_FILENAME,
         MAPPINGS_ARTIFACT_FILENAME,
         CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     }
@@ -702,14 +737,41 @@ def test_main_persists_precomputed_features_uses_max_mapping_index_and_ignores_m
 
     assert m_tr.call_args.kwargs["config"].num_items == 10
     assert result["mlflow_run_id"] is None
+    assert result["promotion"]["dcn_promoted"] is True
+    assert result["promotion"]["champion_model"] == "dcn"
     assert {p.name for p in result["artifact_paths"]} == {
         MODEL_ARTIFACT_FILENAME,
         METRICS_ARTIFACT_FILENAME,
+        PROMOTION_ARTIFACT_FILENAME,
         POPULARITY_ARTIFACT_FILENAME,
         MAPPINGS_ARTIFACT_FILENAME,
         CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
     }
     assert all(p.is_file() for p in result["artifact_paths"])
+
+    # Demotion branch logs warning and writes champion_model='popularity' into promotion.json.
+    demote_dir = tmp_path / "demote_bundle"
+    demote_metrics = {
+        "popularity": {"hit_rate_at_k": 0.6, "ndcg_at_k": 0.4},
+        "dcn": {"hit_rate_at_k": 0.2, "ndcg_at_k": 0.1, "bce_loss": 0.7},
+    }
+    with (
+        mock.patch("retail_ranker.training.train_dcn_model", return_value=(fake_model, {"train_loss": [0.5]})),
+        mock.patch("retail_ranker.training.evaluate_ranking_models", return_value=demote_metrics),
+    ):
+        demote_result = main(
+            feature_outputs=feature_outputs,
+            artifacts_dir=demote_dir,
+            epochs=1,
+            batch_size=2,
+            max_history_len=3,
+            eval_k=2,
+            num_eval_negatives=2,
+            enable_mlflow=False,
+        )
+    assert demote_result["promotion"]["dcn_promoted"] is False
+    assert demote_result["promotion"]["champion_model"] == "popularity"
+    assert json.loads((demote_dir / PROMOTION_ARTIFACT_FILENAME).read_text(encoding="utf-8"))["dcn_promoted"] is False
 
 
 def test_main_rejects_invalid_feature_outputs_and_avoids_orphan_mlflow_runs():

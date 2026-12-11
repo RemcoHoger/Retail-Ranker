@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 import re
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVING_REQUIREMENTS_PATH = REPO_ROOT / "requirements-serving.txt"
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
@@ -118,3 +120,14 @@ def test_dockerfile_enforces_multistage_non_root_healthcheck_and_exec_cmd():
     cmd_args = json.loads(cmd_lines[0][len("CMD ") :])
     assert cmd_args[:4] == ["uvicorn", "retail_ranker.api.app:create_app", "--factory", "--host"]
     assert "--workers" not in cmd_args
+
+
+def test_alert_rules_include_promotion_demotion_warning():
+    alert_rules_path = REPO_ROOT / "infra" / "telemetry" / "alert_rules.yml"
+    rules_doc = yaml.safe_load(alert_rules_path.read_text(encoding="utf-8"))
+    rules = rules_doc["groups"][0]["rules"]
+
+    demoted_rule = next(r for r in rules if r["alert"] == "DCNModelDemotedToPopularity")
+    assert demoted_rule["for"] == "15s"
+    assert demoted_rule["labels"]["severity"] == "warning"
+    assert 'serving_dcn_promoted{job="retail-ranker-api"} == 0' in demoted_rule["expr"]

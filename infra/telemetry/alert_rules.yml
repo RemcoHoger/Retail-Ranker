@@ -48,3 +48,15 @@ groups:
           description: >-
             More than 5% of recent /v1/rank requests returned HTTP 5xx server
             errors.
+
+      - alert: DCNModelDemotedToPopularity
+        expr: serving_dcn_promoted{job="retail-ranker-api"} == 0
+        for: 15s
+        labels:
+          severity: warning
+          service: retail-ranker-api
+        annotations:
+          summary: "DCN model demoted to Popularity baseline in auto mode"
+          description: >-
+            The latest offline evaluation showed DCN did not outperform the
+            Popularity baseline on NDCG@K, so auto serving is routed to PopularityRanker.

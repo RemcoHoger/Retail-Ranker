@@ -27,6 +27,7 @@ from retail_ranker.evaluation import (
     _sample_candidate_pools,
     _score_candidate_pools_dcn,
     _score_candidate_pools_popularity,
+    evaluate_promotion_gate,
     evaluate_ranking_models,
 )
 from retail_ranker.features import GLOBAL_COUNTRY_KEY
@@ -567,3 +568,47 @@ def test_evaluate_ranking_models_rejects_invalid_inputs_and_vocab_mismatches():
     oob_pos_only = test_df.with_columns(pl.lit(0, dtype=pl.Int64).alias("candidate_item_idx"))
     with pytest.raises(ValueError, match="contains no evaluable positive in-catalog interactions"):
         evaluate_ranking_models(oob_pos_only, dcn_model, pop_ranker, mappings, k=2, num_eval_negatives=2)
+
+
+def test_evaluate_promotion_gate_handles_promote_tie_demote_and_invalid_inputs():
+    promoted = evaluate_promotion_gate(
+        {
+            "dcn": {"ndcg_at_k": 0.45, "hit_rate_at_k": 0.6},
+            "popularity": {"ndcg_at_k": 0.30, "hit_rate_at_k": 0.4},
+        }
+    )
+    assert promoted.champion_model == "dcn"
+    assert promoted.dcn_promoted is True
+    assert promoted.metric_name == "ndcg_at_k"
+    assert promoted.lift == pytest.approx(0.15)
+    assert promoted.min_lift == 0.0
+
+    # Strict > threshold: tie or insufficient lift demotes to popularity.
+    tie_decision = evaluate_promotion_gate(
+        {"dcn": {"ndcg_at_k": 0.30}, "popularity": {"ndcg_at_k": 0.30}},
+    )
+    assert tie_decision.champion_model == "popularity"
+    assert tie_decision.dcn_promoted is False
+    assert tie_decision.lift == pytest.approx(0.0)
+
+    insufficient_lift = evaluate_promotion_gate(
+        {"dcn": {"ndcg_at_k": 0.32}, "popularity": {"ndcg_at_k": 0.30}},
+        min_ndcg_lift=0.05,
+    )
+    assert insufficient_lift.champion_model == "popularity"
+    assert insufficient_lift.dcn_promoted is False
+    assert insufficient_lift.min_lift == 0.05
+
+    with pytest.raises(TypeError, match="metrics must be a dict"):
+        evaluate_promotion_gate("invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="missing required model key 'popularity'"):
+        evaluate_promotion_gate({"dcn": {"ndcg_at_k": 0.4}})
+    with pytest.raises(TypeError, match="metrics\\['dcn'\\] must be a dict"):
+        evaluate_promotion_gate({"dcn": [], "popularity": {"ndcg_at_k": 0.4}})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="missing 'ndcg_at_k'"):
+        evaluate_promotion_gate({"dcn": {}, "popularity": {"ndcg_at_k": 0.4}})
+    with pytest.raises(ValueError, match="min_ndcg_lift must be finite"):
+        evaluate_promotion_gate(
+            {"dcn": {"ndcg_at_k": 0.4}, "popularity": {"ndcg_at_k": 0.3}},
+            min_ndcg_lift=float("nan"),
+        )

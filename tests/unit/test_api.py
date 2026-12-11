@@ -496,3 +496,52 @@ def test_api_endpoints_readiness_validation_and_prometheus_metrics(tmp_path: Pat
             assert _get_prometheus_sample(metrics_text, "predicted_score_sum", model_used="dcn") == pytest.approx(
                 expected_dcn_score_sum
             )
+            assert _get_prometheus_sample(metrics_text, "serving_dcn_promoted") == 1.0
+
+
+def test_serving_promotion_gate_routes_auto_to_popularity_and_exposes_gauge(tmp_path: Path):
+    bundle_dir = _write_serving_bundle(tmp_path / "demoted_bundle")
+    promotion_path = bundle_dir / "promotion.json"
+
+    # Malformed or non-boolean promotion.json fails fast.
+    promotion_path.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON in promotion artifact"):
+        load_serving_bundle(bundle_dir)
+
+    promotion_path.write_text(json.dumps({"dcn_promoted": "false"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="boolean 'dcn_promoted'"):
+        load_serving_bundle(bundle_dir)
+
+    # Valid demotion switches auto mode for returning customers to Popularity and sets gauge=0.0.
+    promotion_path.write_text(json.dumps({"champion_model": "popularity", "dcn_promoted": False}), encoding="utf-8")
+    bundle = load_serving_bundle(bundle_dir)
+    assert bundle.dcn_promoted is False
+
+    auto_demoted = rank_candidates(
+        bundle,
+        ["SKU_A", "SKU_B"],
+        customer_id=100,
+        country="United Kingdom",
+    )
+    assert auto_demoted.model_used == "popularity"
+    assert auto_demoted.is_cold_start is False
+
+    forced_dcn = rank_candidates(
+        bundle,
+        ["SKU_A", "SKU_B"],
+        customer_id=100,
+        country="United Kingdom",
+        strategy="dcn",
+    )
+    assert forced_dcn.model_used == "dcn"
+
+    app = create_app(config=APIConfig(artifacts_dir=str(bundle_dir)))
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/rank",
+            json={"customer_id": 100, "country": "United Kingdom", "candidate_stock_codes": ["SKU_A", "SKU_B"]},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["model_used"] == "popularity"
+        assert resp.json()["is_cold_start"] is False
+        assert _get_prometheus_sample(client.get("/metrics").text, "serving_dcn_promoted") == 0.0

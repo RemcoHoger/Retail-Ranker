@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import time
 
-from dagster import FilesystemIOManager, materialize
+from dagster import AssetCheckSeverity, FilesystemIOManager, materialize
 from fastapi.testclient import TestClient
 import mlflow
 import polars as pl
@@ -22,6 +22,7 @@ from configs.configs import APIConfig
 import infra.dagster.assets as dagster_assets
 from infra.dagster.assets import (
     cleaned_transactions,
+    dcn_beats_popularity_baseline,
     evaluation_metrics,
     ranking_features,
     trained_ranker,
@@ -35,7 +36,7 @@ from retail_ranker.features import (
     main as real_run_feature_pipeline,
 )
 from retail_ranker.models import MODEL_ARTIFACT_FILENAME
-from retail_ranker.training import METRICS_ARTIFACT_FILENAME
+from retail_ranker.training import METRICS_ARTIFACT_FILENAME, PROMOTION_ARTIFACT_FILENAME
 from scripts.generate_synthetic_models import generate_synthetic_serving_bundle
 
 
@@ -189,7 +190,7 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
     mlflow.set_tracking_uri(mlflow_uri)
     try:
         result = materialize(
-            [cleaned_transactions, ranking_features, trained_ranker, evaluation_metrics],
+            [cleaned_transactions, ranking_features, trained_ranker, evaluation_metrics, dcn_beats_popularity_baseline],
             resources={"io_manager": FilesystemIOManager(base_dir=str(dagster_io_dir))},
         )
         assert result.success
@@ -197,6 +198,7 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
         for filename in (
             MODEL_ARTIFACT_FILENAME,
             METRICS_ARTIFACT_FILENAME,
+            PROMOTION_ARTIFACT_FILENAME,
             POPULARITY_ARTIFACT_FILENAME,
             MAPPINGS_ARTIFACT_FILENAME,
             CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
@@ -204,6 +206,7 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
             assert (artifacts_dir / filename).is_file(), f"Missing persisted artifact: {filename}"
 
         persisted_metrics = json.loads((artifacts_dir / METRICS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
+        persisted_promotion = json.loads((artifacts_dir / PROMOTION_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
         assert set(persisted_metrics.keys()) == {"dcn", "popularity"}
         for model_key in ("dcn", "popularity"):
             for metric_key in ("hit_rate_at_k", "ndcg_at_k"):
@@ -212,11 +215,17 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
         assert math.isfinite(persisted_metrics["dcn"]["bce_loss"]) and persisted_metrics["dcn"]["bce_loss"] >= 0.0
 
         eval_output = result.output_for_node("evaluation_metrics")
+        assert eval_output["promotion"] == persisted_promotion
+        check_evals = result.get_asset_check_evaluations()
+        assert len(check_evals) == 1
+        assert check_evals[0].passed is persisted_promotion["dcn_promoted"]
         run_id = eval_output["mlflow_run_id"]
         assert run_id is not None
 
         mlflow_client = mlflow.tracking.MlflowClient(tracking_uri=mlflow_uri)
         parent_run = mlflow_client.get_run(run_id)
+        assert parent_run.data.tags["champion_model"] == persisted_promotion["champion_model"]
+        assert parent_run.data.tags["dcn_promoted"] == str(persisted_promotion["dcn_promoted"]).lower()
         assert parent_run.data.metrics["hit_rate_lift_at_k"] == pytest.approx(
             persisted_metrics["dcn"]["hit_rate_at_k"] - persisted_metrics["popularity"]["hit_rate_at_k"]
         )
@@ -224,9 +233,12 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
             persisted_metrics["dcn"]["ndcg_at_k"] - persisted_metrics["popularity"]["ndcg_at_k"]
         )
         parent_artifact_names = {a.path for a in mlflow_client.list_artifacts(run_id)}
-        assert {METRICS_ARTIFACT_FILENAME, MAPPINGS_ARTIFACT_FILENAME, CUSTOMER_HISTORIES_ARTIFACT_FILENAME}.issubset(
-            parent_artifact_names
-        )
+        assert {
+            METRICS_ARTIFACT_FILENAME,
+            PROMOTION_ARTIFACT_FILENAME,
+            MAPPINGS_ARTIFACT_FILENAME,
+            CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
+        }.issubset(parent_artifact_names)
 
         child_runs = mlflow_client.search_runs(
             experiment_ids=[parent_run.info.experiment_id],
@@ -252,6 +264,21 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
     app = create_app(config=APIConfig(artifacts_dir=str(artifacts_dir)))
     with TestClient(app) as client:
         assert client.get("/ready").status_code == 200
+        expected_gauge = "1.0" if persisted_promotion["dcn_promoted"] else "0.0"
+        assert f"serving_dcn_promoted {expected_gauge}" in client.get("/metrics").text
+
+        auto_resp = client.post(
+            "/v1/rank",
+            json={
+                "customer_id": 1001,
+                "country": "United Kingdom",
+                "month": 11,
+                "candidate_stock_codes": ["SKU_1", "SKU_2", "UNSEEN_SKU"],
+            },
+        )
+        assert auto_resp.status_code == 200
+        assert auto_resp.json()["model_used"] == persisted_promotion["champion_model"]
+        assert auto_resp.json()["is_cold_start"] is False
 
         dcn_resp = client.post(
             "/v1/rank",
@@ -260,6 +287,7 @@ def test_unmocked_dagster_materialize_mlflow_and_fastapi_serving(
                 "country": "United Kingdom",
                 "month": 11,
                 "candidate_stock_codes": ["SKU_1", "SKU_2", "UNSEEN_SKU"],
+                "strategy": "dcn",
             },
         )
         assert dcn_resp.status_code == 200
@@ -370,8 +398,83 @@ def test_dagster_fault_tolerance_recovery_preserves_models_and_reuses_upstream(
         assert client.get("/ready").status_code == 200
         resp = client.post(
             "/v1/rank",
-            json={"customer_id": 1001, "country": "United Kingdom", "candidate_stock_codes": ["SKU_1", "SKU_2"]},
+            json={
+                "customer_id": 1001,
+                "country": "United Kingdom",
+                "candidate_stock_codes": ["SKU_1", "SKU_2"],
+                "strategy": "dcn",
+            },
         )
         assert resp.status_code == 200
         assert resp.json()["model_used"] == "dcn"
         assert resp.json()["is_cold_start"] is False
+
+
+def test_dagster_demotes_underperforming_dcn_in_mlflow_dagster_and_fastapi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_parquet = _write_raw_retail_parquet(tmp_path / "raw_demote.parquet")
+    artifacts_dir = tmp_path / "models_demote"
+    dagster_io_dir = tmp_path / "dagster_io_demote"
+    mlflow_uri = (tmp_path / "mlruns_demote").resolve().as_uri()
+
+    _configure_isolated_dagster_paths(monkeypatch, raw_parquet, artifacts_dir)
+    monkeypatch.setattr(
+        dagster_assets,
+        "evaluate_ranking_models",
+        lambda **_kwargs: {
+            "popularity": {"hit_rate_at_k": 0.8, "ndcg_at_k": 0.7},
+            "dcn": {"hit_rate_at_k": 0.3, "ndcg_at_k": 0.2, "bce_loss": 0.6},
+        },
+    )
+
+    previous_tracking_uri = mlflow.get_tracking_uri()
+    mlflow.set_tracking_uri(mlflow_uri)
+    try:
+        result = materialize(
+            [cleaned_transactions, ranking_features, trained_ranker, evaluation_metrics, dcn_beats_popularity_baseline],
+            resources={"io_manager": FilesystemIOManager(base_dir=str(dagster_io_dir))},
+        )
+        assert result.success
+
+        check_evals = result.get_asset_check_evaluations()
+        assert len(check_evals) == 1
+        assert check_evals[0].passed is False
+        assert check_evals[0].severity == AssetCheckSeverity.WARN
+
+        eval_output = result.output_for_node("evaluation_metrics")
+        assert eval_output["promotion"]["dcn_promoted"] is False
+        assert eval_output["promotion"]["champion_model"] == "popularity"
+
+        mlflow_client = mlflow.tracking.MlflowClient(tracking_uri=mlflow_uri)
+        parent_tags = mlflow_client.get_run(eval_output["mlflow_run_id"]).data.tags
+        assert parent_tags["champion_model"] == "popularity"
+        assert parent_tags["dcn_promoted"] == "false"
+        assert parent_tags["quality_gate"] == "demoted"
+    finally:
+        mlflow.set_tracking_uri(previous_tracking_uri)
+
+    app = create_app(config=APIConfig(artifacts_dir=str(artifacts_dir)))
+    with TestClient(app) as client:
+        assert "serving_dcn_promoted 0.0" in client.get("/metrics").text
+
+        auto_resp = client.post(
+            "/v1/rank",
+            json={"customer_id": 1001, "country": "United Kingdom", "candidate_stock_codes": ["SKU_1", "SKU_2"]},
+        )
+        assert auto_resp.status_code == 200
+        assert auto_resp.json()["model_used"] == "popularity"
+        assert auto_resp.json()["is_cold_start"] is False
+
+        dcn_resp = client.post(
+            "/v1/rank",
+            json={
+                "customer_id": 1001,
+                "country": "United Kingdom",
+                "candidate_stock_codes": ["SKU_1", "SKU_2"],
+                "strategy": "dcn",
+            },
+        )
+        assert dcn_resp.status_code == 200
+        assert dcn_resp.json()["model_used"] == "dcn"

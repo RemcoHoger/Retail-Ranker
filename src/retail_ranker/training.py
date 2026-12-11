@@ -56,7 +56,10 @@ from torch.utils.data import BatchSampler, DataLoader, RandomSampler, Sequential
 from configs.configs import PathsConfig, TrainingConfig, run_config
 from retail_ranker.evaluation import (
     DEFAULT_EVAL_K,
+    DEFAULT_MIN_NDCG_LIFT,
     DEFAULT_NUM_EVAL_NEGATIVES,
+    PromotionDecision,
+    evaluate_promotion_gate,
     evaluate_ranking_models,
 )
 from retail_ranker.features import (
@@ -99,6 +102,7 @@ DEFAULT_RANDOM_SEED = run_config.default_random_seed
 DEFAULT_ARTIFACTS_DIR = PathsConfig.models_dir
 
 METRICS_ARTIFACT_FILENAME = PathsConfig.metrics_artifact_filename
+PROMOTION_ARTIFACT_FILENAME = PathsConfig.promotion_artifact_filename
 DEFAULT_MLFLOW_EXPERIMENT = TrainingConfig.mlflow_experiment
 FEATURE_OUTPUT_REQUIRED_KEYS = frozenset({"train_ranking", "test_ranking", "popularity", "mappings"})
 
@@ -455,6 +459,15 @@ def _partition_artifacts_by_run(artifact_paths: Sequence[str | Path]) -> tuple[l
     return shared_artifacts, model_artifacts
 
 
+def _build_promotion_tags(promotion: PromotionDecision) -> dict[str, str]:
+    """Build MLflow run tags describing the offline promotion-gate decision."""
+    return {
+        "champion_model": promotion.champion_model,
+        "dcn_promoted": str(promotion.dcn_promoted).lower(),
+        "quality_gate": "passed" if promotion.dcn_promoted else "demoted",
+    }
+
+
 def log_experiment_to_mlflow(
     config: DCNConfig,
     training_params: dict[str, Any],
@@ -463,6 +476,7 @@ def log_experiment_to_mlflow(
     experiment_name: str = DEFAULT_MLFLOW_EXPERIMENT,
     tracking_uri: str | Path | None = None,
     artifact_paths: Sequence[str | Path] = (),
+    promotion: PromotionDecision | None = None,
 ) -> str:
     """Log pipeline, Popularity Baseline, and DCN runs as nested MLflow runs.
 
@@ -512,8 +526,12 @@ def log_experiment_to_mlflow(
         mlflow.set_tracking_uri(str(tracking_uri))
     mlflow.set_experiment(experiment_name)
 
+    parent_tags = {"run_role": "pipeline"}
+    if promotion is not None:
+        parent_tags.update(_build_promotion_tags(promotion))
+
     with mlflow.start_run(run_name=PARENT_RUN_NAME) as parent_run:
-        mlflow.set_tags({"run_role": "pipeline"})
+        mlflow.set_tags(parent_tags)
         if shared_params:
             mlflow.log_params(shared_params)
         if parent_lift_metrics:
@@ -548,6 +566,7 @@ def _persist_run_artifacts(
     metrics: dict[str, dict[str, float]],
     feature_outputs: dict[str, Any],
     features_already_persisted: bool,
+    promotion: PromotionDecision | None = None,
 ) -> list[Path]:
     """Save model checkpoint, metrics, and serving feature artifacts to disk.
 
@@ -583,6 +602,10 @@ def _persist_run_artifacts(
     metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")
 
     artifact_paths: list[Path] = [model_path, metrics_path]
+    if promotion is not None:
+        promotion_path = (artifacts_dir / PROMOTION_ARTIFACT_FILENAME).resolve()
+        promotion_path.write_text(json.dumps(asdict(promotion), indent=2, sort_keys=True), encoding="utf-8")
+        artifact_paths.append(promotion_path)
     for filename in (
         POPULARITY_ARTIFACT_FILENAME,
         MAPPINGS_ARTIFACT_FILENAME,
@@ -606,6 +629,7 @@ def main(
     history_aggregation: str = DEFAULT_HISTORY_AGGREGATION,
     eval_k: int = DEFAULT_EVAL_K,
     num_eval_negatives: int = DEFAULT_NUM_EVAL_NEGATIVES,
+    min_ndcg_lift: float = DEFAULT_MIN_NDCG_LIFT,
     seed: int = DEFAULT_RANDOM_SEED,
     enable_mlflow: bool = True,
     mlflow_experiment_name: str = DEFAULT_MLFLOW_EXPERIMENT,
@@ -671,6 +695,7 @@ def main(
         )
     validate_positive_int(eval_k, "eval_k")
     validate_positive_int(num_eval_negatives, "num_eval_negatives")
+    validate_real_number(min_ndcg_lift, "min_ndcg_lift")
     validate_int(seed, "seed")
     if not isinstance(enable_mlflow, bool):
         raise TypeError(f"enable_mlflow must be a bool, got {type(enable_mlflow)}")
@@ -735,7 +760,9 @@ def main(
         "seed": seed,
     }
 
-    def _run_evaluation_and_persist(trained_model: DCNRanker) -> tuple[dict[str, dict[str, float]], list[Path]]:
+    def _run_evaluation_and_persist(
+        trained_model: DCNRanker,
+    ) -> tuple[dict[str, dict[str, float]], PromotionDecision, list[Path]]:
         eval_start = time.perf_counter()
         logger.info("Evaluating Popularity Baseline vs. DCN (k=%d, negatives=%d)...", eval_k, num_eval_negatives)
         eval_metrics = evaluate_ranking_models(
@@ -748,9 +775,10 @@ def main(
             max_history_len=max_history_len,
             seed=seed,
         )
+        promotion = evaluate_promotion_gate(eval_metrics, min_ndcg_lift=min_ndcg_lift)
         logger.info(
             "Evaluation completed in %.2fs - Popularity HitRate@%d=%.4f NDCG@%d=%.4f | "
-            "DCN HitRate@%d=%.4f NDCG@%d=%.4f BCE=%.4f",
+            "DCN HitRate@%d=%.4f NDCG@%d=%.4f BCE=%.4f | champion=%s (lift=%.4f)",
             time.perf_counter() - eval_start,
             eval_k,
             eval_metrics["popularity"]["hit_rate_at_k"],
@@ -761,7 +789,15 @@ def main(
             eval_k,
             eval_metrics["dcn"]["ndcg_at_k"],
             eval_metrics["dcn"]["bce_loss"],
+            promotion.champion_model,
+            promotion.lift,
         )
+        if not promotion.dcn_promoted:
+            logger.warning(
+                "DCN underperformed Popularity baseline (ndcg_lift=%.4f <= %.4f); auto serving demoted to popularity",
+                promotion.lift,
+                promotion.min_lift,
+            )
 
         persisted_paths: list[Path] = []
         if validated_artifacts_dir is not None:
@@ -771,9 +807,10 @@ def main(
                 eval_metrics,
                 feature_outputs,
                 features_already_persisted=features_computed_here,
+                promotion=promotion,
             )
             logger.info("Saved %d artifacts to %s", len(persisted_paths), validated_artifacts_dir)
-        return eval_metrics, persisted_paths
+        return eval_metrics, promotion, persisted_paths
 
     mlflow_run_id: str | None = None
     if enable_mlflow:
@@ -809,7 +846,7 @@ def main(
                     seed=seed,
                     on_epoch_end=lambda epoch, loss: mlflow.log_metric("train_loss", loss, step=epoch),
                 )
-                metrics, saved_artifact_paths = _run_evaluation_and_persist(model)
+                metrics, promotion, saved_artifact_paths = _run_evaluation_and_persist(model)
                 shared_artifacts, model_artifacts_by_name = _partition_artifacts_by_run(saved_artifact_paths)
 
                 mlflow.log_metrics(metrics["dcn"])
@@ -824,6 +861,7 @@ def main(
                 for path in model_artifacts_by_name.get("popularity", []):
                     mlflow.log_artifact(str(path))
 
+            mlflow.set_tags(_build_promotion_tags(promotion))
             parent_lift_metrics = _compute_parent_lift_metrics(metrics)
             if parent_lift_metrics:
                 mlflow.log_metrics(parent_lift_metrics)
@@ -842,13 +880,14 @@ def main(
             max_history_len=max_history_len,
             seed=seed,
         )
-        metrics, saved_artifact_paths = _run_evaluation_and_persist(model)
+        metrics, promotion, saved_artifact_paths = _run_evaluation_and_persist(model)
 
     return {
         "model": model,
         "popularity_ranker": popularity_ranker,
         "training_history": training_history,
         "metrics": metrics,
+        "promotion": asdict(promotion),
         "artifact_paths": saved_artifact_paths,
         "mlflow_run_id": mlflow_run_id,
     }

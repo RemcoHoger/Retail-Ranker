@@ -36,7 +36,11 @@ from retail_ranker.models import (
     MODEL_ARTIFACT_FILENAME,
     load_model_artifact,
 )
-from retail_ranker.training import METRICS_ARTIFACT_FILENAME, main as run_training_pipeline
+from retail_ranker.training import (
+    METRICS_ARTIFACT_FILENAME,
+    PROMOTION_ARTIFACT_FILENAME,
+    main as run_training_pipeline,
+)
 
 
 def _build_raw_transactions_parquet(path: Path) -> Path:
@@ -206,11 +210,16 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         for filename in (
             MODEL_ARTIFACT_FILENAME,
             METRICS_ARTIFACT_FILENAME,
+            PROMOTION_ARTIFACT_FILENAME,
             POPULARITY_ARTIFACT_FILENAME,
             MAPPINGS_ARTIFACT_FILENAME,
             CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
         ):
             assert (artifacts_dir / filename).is_file(), f"Missing persisted artifact: {filename}"
+
+        persisted_promotion = json.loads((artifacts_dir / PROMOTION_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
+        assert persisted_promotion == train_result["promotion"]
+        assert persisted_promotion["champion_model"] in {"dcn", "popularity"}
 
         persisted_metrics = json.loads((artifacts_dir / METRICS_ARTIFACT_FILENAME).read_text(encoding="utf-8"))
         assert set(persisted_metrics.keys()) == {"dcn", "popularity"}
@@ -231,9 +240,14 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
             persisted_metrics["dcn"]["ndcg_at_k"] - persisted_metrics["popularity"]["ndcg_at_k"]
         )
         parent_artifact_names = {a.path for a in mlflow_client.list_artifacts(run_id)}
-        assert {METRICS_ARTIFACT_FILENAME, MAPPINGS_ARTIFACT_FILENAME, CUSTOMER_HISTORIES_ARTIFACT_FILENAME}.issubset(
-            parent_artifact_names
-        )
+        assert {
+            METRICS_ARTIFACT_FILENAME,
+            PROMOTION_ARTIFACT_FILENAME,
+            MAPPINGS_ARTIFACT_FILENAME,
+            CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
+        }.issubset(parent_artifact_names)
+        assert parent_run.data.tags["champion_model"] == persisted_promotion["champion_model"]
+        assert parent_run.data.tags["dcn_promoted"] == str(persisted_promotion["dcn_promoted"]).lower()
 
         child_runs = mlflow_client.search_runs(
             experiment_ids=[parent_run.info.experiment_id],
@@ -262,7 +276,21 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         assert client.get("/health").json() == {"status": "ok"}
         assert client.get("/ready").json() == {"status": "ready"}
 
-        # Returning customer 1001 routes to DCN and scores unseen SKU as 0.0.
+        # Auto mode routes returning customer according to promotion decision.
+        auto_resp = client.post(
+            "/v1/rank",
+            json={
+                "customer_id": 1001,
+                "country": "United Kingdom",
+                "month": 11,
+                "candidate_stock_codes": ["SKU_1", "SKU_2", "SKU_6", "UNSEEN_SKU"],
+            },
+        )
+        assert auto_resp.status_code == 200
+        assert auto_resp.json()["model_used"] == persisted_promotion["champion_model"]
+        assert auto_resp.json()["is_cold_start"] is False
+
+        # Explicit strategy="dcn" routes returning customer 1001 to DCN and scores unseen SKU as 0.0.
         dcn_resp = client.post(
             "/v1/rank",
             json={
@@ -270,6 +298,7 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
                 "country": "United Kingdom",
                 "month": 11,
                 "candidate_stock_codes": ["SKU_1", "SKU_2", "SKU_6", "UNSEEN_SKU"],
+                "strategy": "dcn",
             },
         )
         assert dcn_resp.status_code == 200
@@ -283,10 +312,10 @@ def test_unmocked_offline_pipeline_to_fastapi_serving(tmp_path: Path):
         assert dcn_body["items"][-1] == {"stock_code": "UNSEEN_SKU", "score": 0.0, "rank": 4}
         assert all(0.0 < score < 1.0 for score in dcn_scores[:-1])
 
-        # Missing country and month still serve cleanly in-distribution.
+        # Missing country and month still serve cleanly in-distribution under strategy="dcn".
         missing_ctx_resp = client.post(
             "/v1/rank",
-            json={"customer_id": 1001, "candidate_stock_codes": ["SKU_1", "SKU_2"]},
+            json={"customer_id": 1001, "candidate_stock_codes": ["SKU_1", "SKU_2"], "strategy": "dcn"},
         )
         assert missing_ctx_resp.status_code == 200
         assert missing_ctx_resp.json()["model_used"] == "dcn"
@@ -357,6 +386,7 @@ def test_unmocked_mean_pooling_pipeline_reload_and_serving(tmp_path: Path):
                 "country": "United Kingdom",
                 "month": 11,
                 "candidate_stock_codes": ["SKU_1", "SKU_2", "SKU_6"],
+                "strategy": "dcn",
             },
         )
         assert returning_resp.status_code == 200

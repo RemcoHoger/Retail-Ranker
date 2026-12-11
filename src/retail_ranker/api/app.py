@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 import time
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 from prometheus_fastapi_instrumentator import Instrumentator
 import torch
 
@@ -50,6 +50,11 @@ PREDICTED_SCORE = Histogram(
     buckets=PREDICTED_SCORE_BUCKETS,
 )
 
+SERVING_DCN_PROMOTED = Gauge(
+    "serving_dcn_promoted",
+    "1 when DCN passed the offline promotion gate for auto mode, 0 when demoted to Popularity.",
+)
+
 
 def _get_bundle(request: Request) -> ServingBundle:
     """Retrieve the warmed ``ServingBundle`` from app state or fail with 503."""
@@ -80,7 +85,9 @@ def create_app(config: APIConfig | None = None, *, warm_cache: bool = True) -> F
         if api_config.torch_num_threads is not None:
             torch.set_num_threads(api_config.torch_num_threads)
         if warm_cache:
-            application.state.bundle = load_serving_bundle(api_config.artifacts_dir)
+            bundle = load_serving_bundle(api_config.artifacts_dir)
+            application.state.bundle = bundle
+            SERVING_DCN_PROMOTED.set(1.0 if bundle.dcn_promoted else 0.0)
         yield
         application.state.bundle = None
 

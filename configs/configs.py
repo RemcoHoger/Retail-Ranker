@@ -50,6 +50,7 @@ class PathsConfig:
     mappings_artifact_filename: str = "mappings.json"
     customer_histories_artifact_filename: str = "customer_histories.parquet"
     metrics_artifact_filename: str = "metrics.json"
+    promotion_artifact_filename: str = "promotion.json"
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class EvaluationConfig:
     num_eval_negatives: int = 99
     eval_chunk_size: int = 512
     eval_bce_batch_size: int = 8192
+    min_ndcg_lift: float = 0.0
 
 
 @dataclass(frozen=True)

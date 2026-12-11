@@ -8,6 +8,10 @@ import ast
 from pathlib import Path
 import sys
 
+from configs.configs import EvaluationConfig, PathsConfig
+from retail_ranker.evaluation import DEFAULT_MIN_NDCG_LIFT
+from retail_ranker.training import PROMOTION_ARTIFACT_FILENAME
+
 CONFIGS_PATH = Path(__file__).resolve().parents[2] / "configs" / "configs.py"
 
 
@@ -22,3 +26,8 @@ def test_configs_module_imports_only_stdlib_modules() -> None:
 
     non_stdlib = imported_roots - sys.stdlib_module_names
     assert not non_stdlib, f"configs/configs.py must stay stdlib-only, found: {sorted(non_stdlib)}"
+
+
+def test_promotion_config_defaults_and_aliases() -> None:
+    assert PathsConfig.promotion_artifact_filename == PROMOTION_ARTIFACT_FILENAME == "promotion.json"
+    assert EvaluationConfig.min_ndcg_lift == DEFAULT_MIN_NDCG_LIFT == 0.0

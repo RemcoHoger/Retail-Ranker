@@ -28,6 +28,9 @@ Design choices:
    across all candidates in the pool to keep CPU evaluation fast.
 """
 
+from dataclasses import dataclass
+from typing import Literal
+
 import numpy as np
 import polars as pl
 from sklearn.metrics import ndcg_score
@@ -49,6 +52,7 @@ from retail_ranker.validation import (
     validate_mappings_dict,
     validate_positive_int,
     validate_ranking_dataframe,
+    validate_real_number,
 )
 
 DEFAULT_EVAL_K = EvaluationConfig.eval_k
@@ -56,6 +60,74 @@ DEFAULT_NUM_EVAL_NEGATIVES = EvaluationConfig.num_eval_negatives
 DEFAULT_RANDOM_SEED = run_config.default_random_seed
 EVAL_CHUNK_SIZE = EvaluationConfig.eval_chunk_size
 EVAL_BCE_BATCH_SIZE = EvaluationConfig.eval_bce_batch_size
+DEFAULT_MIN_NDCG_LIFT = EvaluationConfig.min_ndcg_lift
+PROMOTION_METRIC_NAME = "ndcg_at_k"
+
+
+@dataclass(frozen=True)
+class PromotionDecision:
+    """Offline quality-gate outcome deciding the active ``auto`` serving champion."""
+
+    champion_model: Literal["dcn", "popularity"]
+    dcn_promoted: bool
+    metric_name: str
+    dcn_score: float
+    popularity_score: float
+    lift: float
+    min_lift: float
+
+
+def evaluate_promotion_gate(
+    metrics: dict[str, dict[str, float]],
+    *,
+    min_ndcg_lift: float = DEFAULT_MIN_NDCG_LIFT,
+) -> PromotionDecision:
+    """Compare DCN against the Popularity baseline to decide model promotion.
+
+    Args:
+        metrics: Nested benchmark output from ``evaluate_ranking_models`` containing
+            ``"dcn"`` and ``"popularity"`` metric dictionaries.
+        min_ndcg_lift: Minimum required NDCG@K improvement (``dcn - popularity``)
+            strictly exceeded to promote the DCN model.
+
+    Returns:
+        ``PromotionDecision`` indicating whether ``dcn`` is promoted or demoted
+        to ``popularity``.
+
+    Raises:
+        TypeError: If ``metrics`` or its score fields have invalid types.
+        ValueError: If required keys are missing or scores/thresholds are non-finite.
+    """
+    if not isinstance(metrics, dict):
+        raise TypeError(f"metrics must be a dict, got {type(metrics)}")
+    validate_real_number(min_ndcg_lift, "min_ndcg_lift")
+
+    for model_key in ("dcn", "popularity"):
+        if model_key not in metrics:
+            raise ValueError(f"metrics is missing required model key {model_key!r}")
+        model_metrics = metrics[model_key]
+        if not isinstance(model_metrics, dict):
+            raise TypeError(f"metrics[{model_key!r}] must be a dict, got {type(model_metrics)}")
+        if PROMOTION_METRIC_NAME not in model_metrics:
+            raise ValueError(f"metrics[{model_key!r}] is missing {PROMOTION_METRIC_NAME!r}")
+        validate_real_number(model_metrics[PROMOTION_METRIC_NAME], f"metrics[{model_key!r}][{PROMOTION_METRIC_NAME!r}]")
+
+    dcn_score = float(metrics["dcn"][PROMOTION_METRIC_NAME])
+    popularity_score = float(metrics["popularity"][PROMOTION_METRIC_NAME])
+    min_lift = float(min_ndcg_lift)
+    lift = dcn_score - popularity_score
+    dcn_promoted = lift > min_lift
+    champion_model: Literal["dcn", "popularity"] = "dcn" if dcn_promoted else "popularity"
+
+    return PromotionDecision(
+        champion_model=champion_model,
+        dcn_promoted=dcn_promoted,
+        metric_name=PROMOTION_METRIC_NAME,
+        dcn_score=dcn_score,
+        popularity_score=popularity_score,
+        lift=lift,
+        min_lift=min_lift,
+    )
 
 
 def _compute_test_bce_loss(

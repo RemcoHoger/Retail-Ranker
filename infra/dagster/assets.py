@@ -27,15 +27,27 @@ Maintainer notes:
 from dataclasses import asdict
 import json
 from pathlib import Path
+import shutil
 from typing import Any
 
-from dagster import AssetExecutionContext, Backoff, MetadataValue, RetryPolicy, asset
+from dagster import (
+    AssetCheckResult,
+    AssetCheckSeverity,
+    AssetExecutionContext,
+    Backoff,
+    MetadataValue,
+    RetryPolicy,
+    asset,
+    asset_check,
+)
 import polars as pl
 
 from retail_ranker.data import main as run_data_pipeline
 from retail_ranker.evaluation import (
     DEFAULT_EVAL_K,
+    DEFAULT_MIN_NDCG_LIFT,
     DEFAULT_NUM_EVAL_NEGATIVES,
+    evaluate_promotion_gate,
     evaluate_ranking_models,
 )
 from retail_ranker.features import (
@@ -63,10 +75,12 @@ from retail_ranker.training import (
     DEFAULT_RANDOM_SEED,
     DEFAULT_WEIGHT_DECAY,
     METRICS_ARTIFACT_FILENAME,
+    PROMOTION_ARTIFACT_FILENAME,
     log_experiment_to_mlflow,
     train_dcn_model,
 )
 
+STAGING_SUBDIR_NAME = ".staging"
 _SERVING_FEATURE_ARTIFACT_FILENAMES = (
     POPULARITY_ARTIFACT_FILENAME,
     MAPPINGS_ARTIFACT_FILENAME,
@@ -91,7 +105,7 @@ def _collect_existing_artifact_paths(artifacts_dir: Path, model_path: Path, metr
         Ordered list of existing resolved artifact file paths.
     """
     artifact_paths: list[Path] = [model_path.resolve(), metrics_path.resolve()]
-    for filename in _SERVING_FEATURE_ARTIFACT_FILENAMES:
+    for filename in (*_SERVING_FEATURE_ARTIFACT_FILENAMES, PROMOTION_ARTIFACT_FILENAME):
         candidate = (artifacts_dir / filename).resolve()
         if candidate.is_file():
             artifact_paths.append(candidate)
@@ -187,25 +201,21 @@ def trained_ranker(
     model, training_history = train_dcn_model(
         train_ranking_df=ranking_features["train_ranking"], config=config, **training_params
     )
-    model_path = save_model_artifact(model, Path(DEFAULT_ARTIFACTS_DIR) / MODEL_ARTIFACT_FILENAME)
-    # Persist serving feature artifacts alongside the new checkpoint only after training succeeds.
-    _save_serving_artifacts(
-        model_path.parent,
-        ranking_features["popularity"],
-        ranking_features["mappings"],
-        ranking_features["customer_histories"],
+    # Write candidate checkpoint to staging so evaluation_metrics gates promotion into models/.
+    staged_model_path = save_model_artifact(
+        model, Path(DEFAULT_ARTIFACTS_DIR) / STAGING_SUBDIR_NAME / MODEL_ARTIFACT_FILENAME
     )
     train_losses = training_history["train_loss"]
 
     context.add_output_metadata(
         {
-            "model_path": str(model_path),
+            "model_path": str(staged_model_path),
             "final_train_loss": float(train_losses[-1]) if train_losses else None,
             "epochs": DEFAULT_EPOCHS,
         }
     )
     return {
-        "model_path": str(model_path),
+        "model_path": str(staged_model_path),
         "config": asdict(config),
         "training_history": training_history,
         "training_params": training_params,
@@ -218,12 +228,12 @@ def evaluation_metrics(
     ranking_features: dict[str, Any],
     trained_ranker: dict[str, Any],
 ) -> dict[str, Any]:
-    """Benchmark ``DCNRanker`` against ``PopularityRanker`` and log to MLflow.
+    """Benchmark candidate ``DCNRanker``, run promotion gate, publish bundle, and log to MLflow.
 
-    Loads the trained checkpoint from ``trained_ranker["model_path"]``, computes
-    offline HitRate@K, NDCG@K, and BCE loss on ``test_ranking``, persists
-    ``metrics.json`` beside the model checkpoint, and logs the nested parent/child
-    runs and artifacts to MLflow.
+    Loads the staged checkpoint from ``trained_ranker["model_path"]``, computes
+    offline HitRate@K, NDCG@K, and BCE loss on ``test_ranking``, evaluates the
+    promotion gate against ``PopularityRanker``, publishes the serving bundle and
+    ``promotion.json`` into ``models/``, and logs nested runs and tags to MLflow.
 
     Args:
         context: Dagster execution context used to attach materialization metadata.
@@ -231,12 +241,16 @@ def evaluation_metrics(
         trained_ranker: Output dictionary from ``trained_ranker``.
 
     Returns:
-        Serializable summary dictionary with ``metrics``, ``metrics_path``, and
-        ``mlflow_run_id``.
+        Serializable summary dictionary with ``metrics``, ``promotion``,
+        ``metrics_path``, ``promotion_path``, and ``mlflow_run_id``.
     """
-    model_path = Path(trained_ranker["model_path"])
-    artifacts_dir = model_path.parent
-    dcn_model = load_model_artifact(model_path)
+    staged_model_path = Path(trained_ranker["model_path"])
+    artifacts_dir = (
+        staged_model_path.parent.parent
+        if staged_model_path.parent.name == STAGING_SUBDIR_NAME
+        else staged_model_path.parent
+    ).resolve()
+    dcn_model = load_model_artifact(staged_model_path)
     popularity_ranker = PopularityRanker(ranking_features["popularity"])
 
     metrics = evaluate_ranking_models(
@@ -249,34 +263,86 @@ def evaluation_metrics(
         max_history_len=DEFAULT_MAX_HISTORY_LEN,
         seed=DEFAULT_RANDOM_SEED,
     )
+    promotion = evaluate_promotion_gate(metrics, min_ndcg_lift=DEFAULT_MIN_NDCG_LIFT)
+    promotion_dict = asdict(promotion)
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+    promoted_model_path = (artifacts_dir / MODEL_ARTIFACT_FILENAME).resolve()
+    if staged_model_path.resolve() != promoted_model_path:
+        shutil.copy2(staged_model_path, promoted_model_path)
+    if "customer_histories" in ranking_features:
+        _save_serving_artifacts(
+            artifacts_dir,
+            ranking_features["popularity"],
+            ranking_features["mappings"],
+            ranking_features["customer_histories"],
+        )
+
     metrics_path = (artifacts_dir / METRICS_ARTIFACT_FILENAME).resolve()
     metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")
+
+    promotion_path = (artifacts_dir / PROMOTION_ARTIFACT_FILENAME).resolve()
+    promotion_path.write_text(json.dumps(promotion_dict, indent=2, sort_keys=True), encoding="utf-8")
+
+    if not promotion.dcn_promoted:
+        context.log.warning(
+            "DCN underperformed Popularity baseline (ndcg_lift=%.4f <= %.4f); auto serving demoted to popularity",
+            promotion.lift,
+            promotion.min_lift,
+        )
 
     eval_and_training_params = {
         **trained_ranker["training_params"],
         "eval_k": DEFAULT_EVAL_K,
         "num_eval_negatives": DEFAULT_NUM_EVAL_NEGATIVES,
     }
-    artifact_paths = _collect_existing_artifact_paths(artifacts_dir, model_path, metrics_path)
+    artifact_paths = _collect_existing_artifact_paths(artifacts_dir, promoted_model_path, metrics_path)
     mlflow_run_id = log_experiment_to_mlflow(
         config=DCNConfig(**trained_ranker["config"]),
         training_params=eval_and_training_params,
         training_history=trained_ranker["training_history"],
         metrics=metrics,
         artifact_paths=artifact_paths,
+        promotion=promotion,
     )
 
     context.add_output_metadata(
         {
             "metrics": MetadataValue.json(metrics),
+            "promotion": MetadataValue.json(promotion_dict),
+            "champion_model": promotion.champion_model,
+            "dcn_promoted": promotion.dcn_promoted,
+            "ndcg_at_k_lift": promotion.lift,
             "metrics_path": str(metrics_path),
+            "promotion_path": str(promotion_path),
             "mlflow_run_id": mlflow_run_id,
         }
     )
     return {
         "metrics": metrics,
+        "promotion": promotion_dict,
         "metrics_path": str(metrics_path),
+        "promotion_path": str(promotion_path),
         "mlflow_run_id": mlflow_run_id,
     }
+
+
+@asset_check(
+    asset=evaluation_metrics,
+    description="Verify DCN outperforms the Popularity baseline on NDCG@K before auto serving.",
+)
+def dcn_beats_popularity_baseline(evaluation_metrics: dict[str, Any]) -> AssetCheckResult:
+    """Emit a Dagster UI warning check when DCN does not beat Popularity on NDCG@K."""
+    promotion = evaluation_metrics["promotion"]
+    passed = bool(promotion["dcn_promoted"])
+    return AssetCheckResult(
+        passed=passed,
+        severity=AssetCheckSeverity.WARN,
+        metadata={
+            "champion_model": promotion["champion_model"],
+            "dcn_ndcg_at_k": float(promotion["dcn_score"]),
+            "popularity_ndcg_at_k": float(promotion["popularity_score"]),
+            "ndcg_lift": float(promotion["lift"]),
+            "min_lift": float(promotion["min_lift"]),
+        },
+    )

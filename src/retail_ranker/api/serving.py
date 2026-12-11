@@ -31,6 +31,7 @@ from pathlib import Path
 import polars as pl
 import torch
 
+from configs.configs import PathsConfig
 from retail_ranker.api.schemas import (
     STRATEGY_AUTO,
     STRATEGY_POPULARITY,
@@ -158,6 +159,7 @@ class ServingBundle:
     country_to_idx: dict[str, int]
     history_store: CustomerHistoryStore
     max_history_len: int = DEFAULT_MAX_HISTORY_LEN
+    dcn_promoted: bool = True
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,20 @@ class RankingResult:
     is_cold_start: bool
     num_candidates: int
     num_unknown_candidates: int
+
+
+def _load_dcn_promoted(artifacts_dir: Path) -> bool:
+    """Read the offline promotion-gate flag from ``promotion.json``, defaulting to ``True`` if absent."""
+    promotion_path = artifacts_dir / PathsConfig.promotion_artifact_filename
+    if not promotion_path.is_file():
+        return True
+    try:
+        payload = json.loads(promotion_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in promotion artifact: {promotion_path}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("dcn_promoted"), bool):
+        raise ValueError(f"promotion artifact must be a JSON object with boolean 'dcn_promoted': {promotion_path}")
+    return payload["dcn_promoted"]
 
 
 def load_serving_bundle(
@@ -224,6 +240,7 @@ def load_serving_bundle(
         base_dir / CUSTOMER_HISTORIES_ARTIFACT_FILENAME,
         max_item_idx=dcn_model.config.num_items,
     )
+    dcn_promoted = _load_dcn_promoted(base_dir)
 
     return ServingBundle(
         dcn_model=dcn_model,
@@ -232,6 +249,7 @@ def load_serving_bundle(
         country_to_idx=country_to_idx,
         history_store=history_store,
         max_history_len=max_history_len,
+        dcn_promoted=dcn_promoted,
     )
 
 
@@ -314,7 +332,9 @@ def rank_candidates(
     is_cold_start = history is None
     num_unknown_candidates = sum(1 for code in candidate_stock_codes if code not in bundle.item_to_idx)
 
-    use_popularity = strategy == STRATEGY_POPULARITY or (strategy == STRATEGY_AUTO and is_cold_start)
+    use_popularity = strategy == STRATEGY_POPULARITY or (
+        strategy == STRATEGY_AUTO and (is_cold_start or not bundle.dcn_promoted)
+    )
     if use_popularity:
         model_used: ModelUsed = "popularity"
         ranked = bundle.popularity_ranker.rank_candidates(country, candidate_stock_codes)
