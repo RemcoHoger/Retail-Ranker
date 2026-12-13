@@ -18,7 +18,7 @@ An end-to-end MLOps system for e-commerce candidate product reranking, built on 
 
 Given a shopper (optional `customer_id`), request context (`country`, `month`), and a list of candidate product stock codes (for example, from a search result or category page), the service (`POST /v1/rank`) orders those candidates by predicted purchase likelihood.
 
-The modeling setup takes inspiration from one of Picnic's engineering blog post, [*The Bitter Lesson, Sweet Results: How We Rebuilt Picnic's Recipe Recommender*](https://jobs.picnic.app/en/blogs/the-bitter-lesson-sweet-results-how-we-rebuilt-picnics-recipe-recommender): framing the task as candidate-pool reranking rather than full-catalog retrieval, replacing hand-crafted customer aggregates with a Deep & Cross Network (DCN) over learned purchase-history embeddings, and benchmarking every iteration against a popularity baseline.
+The modeling setup takes inspiration from one of Picnic's engineering blog posts, [*The Bitter Lesson, Sweet Results: How We Rebuilt Picnic's Recipe Recommender*](https://jobs.picnic.app/en/blogs/the-bitter-lesson-sweet-results-how-we-rebuilt-picnics-recipe-recommender): framing the task as candidate-pool reranking rather than full-catalog retrieval, replacing hand-crafted customer aggregates with a Deep & Cross Network (DCN) over learned purchase-history embeddings, and benchmarking every iteration against a popularity baseline.
 
 Applying this approach to the UCI Online Retail II dataset (~1.07M multi-sheet Excel transaction rows) introduced several practical constraints that shaped the pipeline:
 
@@ -74,7 +74,7 @@ On the chronological holdout split (`models/metrics.json`), each positive test p
 | Data Processing | **Polars** | Multi-threaded Rust execution over ~1.07M rows without JVM/cluster overhead |
 | Orchestration & Tracking | **Dagster + MLflow** (local) | Lightweight single-process asset lineage with `FilesystemIOManager` checkpointing and nested MLflow experiment runs (vs. multi-container Airflow) |
 | Model & Serving | **PyTorch DCN + FastAPI** | Low-latency CPU inference without GPU overhead, strict Pydantic v2 contracts, and automatic cold-start fallback |
-| Containerization | **Multi-stage Docker** | Separates dev/training deps (`requirements.txt`) from slim non-root runtime (`requirements-serving.txt`, UID `10001`) |
+| Containerization | **Docker** | Separates dev/training deps (`requirements.txt`) from slim non-root runtime (`requirements-serving.txt`, UID `10001`) |
 | Kubernetes & DTAP | **`kind` + Kustomize** | Local Kubernetes setup using `configMapGenerator` hashes so switching `dev`/`test`/`acc`/`prod` triggers automatic `RollingUpdate` rollouts |
 | Telemetry | **Prometheus + Alertmanager + Grafana** | Tracks both system health (CPU, RSS vs. limits, HTTP latency) and ML-specific behavior (`HighColdStartFallbackRatio`, score distribution) |
 | CI/CD | **GitHub Actions + GHCR** | 3-stage gated pipeline (`lint-and-test` -> `docker-verify` -> `publish-image`) using deterministic synthetic models and Buildx GHA caching to verify the live Docker/Compose stack without downloading the UCI dataset in CI |

@@ -50,7 +50,7 @@ k8s-up:
 
 .PHONY: k8s-deploy
 k8s-deploy:
-	kind load docker-image retail-ranker-api:latest --name $(K8S_CLUSTER_NAME)
+	docker save retail-ranker-api:latest | kind load image-archive /dev/stdin --name $(K8S_CLUSTER_NAME)
 	kubectl apply -k infra/k8s/overlays/$(K8S_ENV)
 	kubectl -n retail-ranker rollout status deployment/retail-ranker-api --timeout=120s
 
