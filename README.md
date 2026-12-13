@@ -1,6 +1,6 @@
 # Retail Ranker
 
-[![CI/CD](https://github.com/RemcoHoger/MLOps-Project/actions/workflows/cicd.yml/badge.svg)](https://github.com/RemcoHoger/MLOps-Project/actions/workflows/cicd.yml)
+[![CI/CD](https://github.com/RemcoHoger/Retail-Ranker/actions/workflows/cicd.yml/badge.svg)](https://github.com/RemcoHoger/Retail-Ranker/actions/workflows/cicd.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![Polars](https://img.shields.io/badge/Polars-CD792C?logo=polars&logoColor=white)](https://pola.rs/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
@@ -12,19 +12,24 @@
 [![Prometheus](https://img.shields.io/badge/Prometheus-E6522C?logo=prometheus&logoColor=white)](https://prometheus.io/)
 [![Grafana](https://img.shields.io/badge/Grafana-F46800?logo=grafana&logoColor=white)](https://grafana.com/)
 
-End-to-end, production-ready candidate reranking MLOps system built on the UCI Online Retail II dataset (~1.07M transactions), featuring Polars feature engineering, Dagster orchestration, MLflow tracking, FastAPI CPU serving, Prometheus/Alertmanager/Grafana observability, and Kubernetes (`kind`) DTAP deployment.
+An end-to-end MLOps system for e-commerce candidate product reranking, built on the UCI Online Retail II dataset. It covers Polars data processing, Dagster orchestration, MLflow experiment tracking, PyTorch CPU training and FastAPI serving, Prometheus/Alertmanager/Grafana monitoring, local Kubernetes (`kind`) DTAP deployment, and GitHub Actions CI/CD.
 
-## Highlights
+## Problem & Approach
 
-- **Personalized Deep & Cross Network (DCN) + Cold-Start Fallback:** Scores candidate product pools per customer context and automatically falls back to country-aware popularity ranking for anonymous or unseen customers (`49.99%` HitRate@10 / `31.54%` NDCG@10 vs. `42.34%` / `22.91%` baseline).
-- **Train/Serve Parity by Construction:** Shared validation, mapping, and model modules (`src/retail_ranker/`) persist an immutable serving bundle (`dcn_model.pt`, `mappings.json`, `popularity.parquet`, `customer_histories.parquet`) loaded once at FastAPI startup.
-- **Lightweight Offline Orchestration & Experiment Tracking:** Single-process Dagster asset graph (`cleaned_transactions -> ranking_features -> trained_ranker -> evaluation_metrics`) with `FilesystemIOManager` recovery and nested MLflow runs.
-- **Full Observability & Alerting Stack:** Multi-container Docker Compose stack with Prometheus, Alertmanager, and a provisioned 6-panel Grafana dashboard, plus a synthetic traffic generator (`make demo` / `make demo-alerts`) that mirrors Online Retail II distributions and trips live alerts.
-- **Containerized Serving, Kubernetes DTAP & CI/CD:** Multi-stage non-root CPU Docker image, `kind` Kubernetes manifests with Kustomize DTAP overlays (`dev`, `test`, `acc`, `prod`), and GitHub Actions CI/CD running `ruff`, unit & pipeline integration tests (`>= 80%` coverage gate), live Docker Compose verification, and GHCR publishing.
+Given a shopper (optional `customer_id`), request context (`country`, `month`), and a list of candidate product stock codes (for example, from a search result or category page), the service (`POST /v1/rank`) orders those candidates by predicted purchase likelihood.
 
-## Overview & Architecture
+The modeling setup takes inspiration from one of Picnic's engineering blog post, [*The Bitter Lesson, Sweet Results: How We Rebuilt Picnic's Recipe Recommender*](https://jobs.picnic.app/en/blogs/the-bitter-lesson-sweet-results-how-we-rebuilt-picnics-recipe-recommender): framing the task as candidate-pool reranking rather than full-catalog retrieval, replacing hand-crafted customer aggregates with a Deep & Cross Network (DCN) over learned purchase-history embeddings, and benchmarking every iteration against a popularity baseline.
 
-Retail Ranker turns raw historical e-commerce invoices into a real-time candidate reranking service (`POST /v1/rank`). Offline, the pipeline ingests multi-sheet Excel transactions, cleans cancellations and administrative SKUs with Polars, splits chronologically to prevent data leakage, builds sequence-aware purchase histories, trains a PyTorch `DCNRanker` with contextual feature dropout, and benchmarks it against a `PopularityRanker` baseline. Online, FastAPI loads the immutable serving artifacts into memory, handles out-of-vocabulary SKUs deterministically at `0.0`, and exposes Prometheus metrics scraped every 5 seconds.
+Applying this approach to the UCI Online Retail II dataset (~1.07M multi-sheet Excel transaction rows) introduced several practical constraints that shaped the pipeline:
+
+- **Purchase logs only (no clicks or impressions):** Training uses explicit negative sampling (`4` unbought catalog items per positive purchase; `99` per positive during evaluation) optimized with Binary Cross-Entropy (`BCEWithLogitsLoss`).
+- **Noisy invoices & temporal leakage:** Polars cleaning removes cancellations and administrative stock codes. Train/test splitting is strictly chronological (`80/20`) at the invoice level, and customer purchase histories (up to `50` prior items) are constructed strictly point-in-time.
+- **Cold-start shoppers (~22% anonymous checkouts), missing context & unseen SKUs:** A country-aware `PopularityRanker` (with a global fallback table) serves anonymous or unseen customers. During training, `10%` contextual dropout masks `country` and `month` so missing request context remains in-distribution, while out-of-vocabulary candidate SKUs receive a deterministic `0.0` score so they do not outrank known catalog items.
+- **Model architecture:** `DCNRanker` embeds candidate items, purchase histories (pooled via candidate-conditioned target attention by default, or configurable mean pooling), `country`, and `month`, then passes the concatenated vector through parallel Cross (`2` layers) and Deep MLP (`64 -> 32`) branches.
+
+## System Architecture
+
+Offline, Dagster orchestrates cleaning, leakage-free feature generation, CPU PyTorch training, baseline benchmarking, and MLflow logging before publishing the serving bundle to `models/`. Online, FastAPI loads the immutable bundle once at startup and exposes Prometheus metrics scraped every 5 seconds by Prometheus, Alertmanager, and Grafana.
 
 ```mermaid
 flowchart LR
@@ -33,7 +38,7 @@ flowchart LR
         Clean --> Feat["ranking_features"]
         Feat --> Train["trained_ranker (DCN + Popularity)"]
         Train --> Eval["evaluation_metrics -> MLflow"]
-        Train --> Bundle["models/ Serving Bundle"]
+        Eval --> Bundle["models/ Serving Bundle"]
     end
 
     subgraph Online ["Online Serving & Telemetry (Docker Compose / kind K8s)"]
@@ -44,23 +49,35 @@ flowchart LR
     end
 ```
 
-### Offline Benchmark (`models/metrics.json`)
+## Offline Evaluation
+
+On the chronological holdout split (`models/metrics.json`), each positive test purchase is ranked against `99` sampled catalog negatives (`100`-candidate pools) using tie-aware `HitRate@10`, `NDCG@10`, and test `BCE Loss`. The `evaluation_metrics` asset also enforces an NDCG@10 lift gate against `PopularityRanker`.
 
 | Model | HitRate@10 | NDCG@10 | BCE Loss | Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **DCNRanker** | **0.4999** (+18.1% rel.) | **0.3154** (+37.6% rel.) | 0.4114 | Personalized ranking for returning customers |
 | **PopularityRanker** | 0.4234 | 0.2291 | — | Cold-start & explicit fallback baseline |
 
-### Key Design Choices
+## Key MLOps Capabilities
 
-| Component | Choice | Rationale |
+- **DCN with Target Attention & Cold-Start Fallback:** Scores candidate pools per customer context using target-attended purchase histories and automatically falls back to country-aware `PopularityRanker` for anonymous or unseen customers.
+- **Shared Offline/Online Code & Validated Serving Bundle:** Shared validation, mapping, and model modules (`src/retail_ranker/`) persist `dcn_model.pt`, `mappings.json`, `popularity.parquet`, `customer_histories.parquet`, and `promotion.json`, loaded once at FastAPI startup with `weights_only=True` and cross-validated index bounds.
+- **End-to-End Model Promotion Gate:** Dagster stages candidate checkpoints in `models/.staging/`, benchmarks NDCG@K lift against `PopularityRanker` with an `@asset_check`, and writes `promotion.json`; if DCN underperforms, online `auto` serving automatically demotes to `PopularityRanker` and triggers the `DCNModelDemotedToPopularity` alert.
+- **Monitoring & Alerting Stack:** Docker Compose stack running FastAPI, Prometheus, Alertmanager, and a provisioned 6-panel Grafana dashboard, paired with a synthetic traffic generator (`make demo` / `make demo-alerts`) that mirrors Online Retail II distributions and triggers live alerts.
+- **Containerized Serving & Kubernetes DTAP:** Multi-stage non-root CPU Docker image (`UID 10001`) and `kind` Kubernetes manifests with Kustomize DTAP overlays (`dev`, `test`, `acc`, `prod`) that trigger automatic `RollingUpdate` rollouts on environment switches.
+- **Automated CI/CD & Live Stack Verification:** 3-stage GitHub Actions pipeline running `ruff` and unit/pipeline integration tests (`>= 80%` coverage gate), live Docker container and 4-service Compose verification using synthetic models, and GHCR image publishing on `main` and version tags.
+
+## Key Design Choices
+
+| Component | Choice | Why |
 | :--- | :--- | :--- |
 | Data Processing | **Polars** | Multi-threaded Rust execution over ~1.07M rows without JVM/cluster overhead |
-| Orchestration | **Dagster** (local) | Lightweight single-process execution with asset lineage and `FilesystemIOManager` checkpointing (vs. multi-container Airflow) |
-| Model & Serving | **PyTorch DCN + FastAPI** | Sub-millisecond CPU inference, strict Pydantic v2 contracts, and automatic cold-start fallback |
+| Orchestration & Tracking | **Dagster + MLflow** (local) | Lightweight single-process asset lineage with `FilesystemIOManager` checkpointing and nested MLflow experiment runs (vs. multi-container Airflow) |
+| Model & Serving | **PyTorch DCN + FastAPI** | Low-latency CPU inference without GPU overhead, strict Pydantic v2 contracts, and automatic cold-start fallback |
 | Containerization | **Multi-stage Docker** | Separates dev/training deps (`requirements.txt`) from slim non-root runtime (`requirements-serving.txt`, UID `10001`) |
-| Kubernetes & DTAP | **`kind` + Kustomize** | Zero-cost local Kubernetes using `configMapGenerator` hashes so switching `dev`/`test`/`acc`/`prod` triggers automatic `RollingUpdate` rollouts |
+| Kubernetes & DTAP | **`kind` + Kustomize** | Local Kubernetes setup using `configMapGenerator` hashes so switching `dev`/`test`/`acc`/`prod` triggers automatic `RollingUpdate` rollouts |
 | Telemetry | **Prometheus + Alertmanager + Grafana** | Tracks both system health (CPU, RSS vs. limits, HTTP latency) and ML-specific behavior (`HighColdStartFallbackRatio`, score distribution) |
+| CI/CD | **GitHub Actions + GHCR** | 3-stage gated pipeline (`lint-and-test` -> `docker-verify` -> `publish-image`) using deterministic synthetic models and Buildx GHA caching to verify the live Docker/Compose stack without downloading the UCI dataset in CI |
 
 ## Installation & Requirements
 
@@ -69,8 +86,8 @@ flowchart LR
 - **Containers & K8s:** Docker & Docker Compose (for serving + telemetry stack); `kind` & `kubectl` (for Kubernetes deployment)
 
 ```bash
-git clone https://github.com/RemcoHoger/MLOps-Project.git
-cd MLOps-Project
+git clone https://github.com/RemcoHoger/Retail-Ranker.git
+cd Retail-Ranker
 
 python3.11 -m venv venv
 source venv/bin/activate
@@ -81,7 +98,7 @@ pip install --no-deps -e .
 
 ## Quickstart & Live Demo
 
-Follow this two-step workflow: first populate the serving bundle in `models/` (Step 1), then serve it with either Docker Compose + telemetry or local Kubernetes (`kind`) (Step 2).
+Follow this two-step workflow: first populate the serving bundle in `models/` (Step 1), then serve it with either Docker Compose + telemetry or local Kubernetes (`kind`) (Step 2). For the fastest end-to-end verification (~2 minutes, no dataset download), run **Option 1A** followed by **Option 2A**; use **Option 1B** for full offline training on UCI Online Retail II.
 
 ### Step 1: Prepare the Serving Bundle (`models/`)
 
@@ -189,15 +206,13 @@ curl -s http://localhost:8000/v1/rank \
 ## Testing & Code Quality
 
 ```bash
-# Unit & in-process integration tests with 80% coverage gate (matches CI lint-and-test)
-coverage run -m pytest -v -p no:warnings -m "not docker and not live and not k8s" .
-coverage report --fail-under=80
+# Run test suite with >= 80% coverage gate (live docker/compose/k8s tests auto-skip if not running)
+make test
 
-# Lint and formatting checks
-ruff check configs/ src/retail_ranker/ infra/dagster/ scripts/ tests/
-ruff format --check --line-length 120 configs/ src/retail_ranker/ infra/dagster/ scripts/ tests/
+# Run lint and formatting checks (matches CI)
+make lint
 
-# Live infrastructure integration tests (require Docker / Compose / kind running)
+# Optionally target live infrastructure suites individually
 pytest -v -m docker tests/integration/test_docker_container.py
 pytest -v -m live tests/integration/test_monitoring_stack.py
 pytest -v -m k8s tests/integration/test_k8s_deployment.py
@@ -241,10 +256,15 @@ pytest -v -m k8s tests/integration/test_k8s_deployment.py
 
 ## Limitations & Future Work
 
-The current system intentionally favors zero-cost local reproducibility and low operational overhead; moving to enterprise production would address the following tradeoffs:
+This project is scoped to run locally without cloud infrastructure; moving to a production environment would require addressing the following tradeoffs:
 
-- **Item Cold-Start:** Out-of-vocabulary stock codes currently receive a deterministic score of `0.0` (so unknown items do not outrank known catalog products). Future work would add a lightweight text/content-embedding tower over item descriptions.
+- **Item Cold-Start:** Out-of-vocabulary stock codes currently receive a deterministic score of `0.0` (so unknown items do not outrank known catalog products). Future work would add a lightweight text/content-embedding tower over item descriptions to improve zero-shot capabilities.
 - **Static Customer History Store:** `CustomerHistoryStore` loads an immutable `customer_histories.parquet` snapshot at startup. In production, this abstraction is designed to swap to an online feature store (e.g., Redis or Feast) updated by streaming checkout events.
 - **Artifact Distribution & Scheduled Retraining:** Models are currently mounted from local disk (`./models` / `hostPath`) and triggered manually via Dagster. Production deployment would pull versioned models from S3 / MLflow Model Registry and trigger Dagster retraining on schedules or cold-start/drift alerts.
 - **Authentication, TLS & Alert Routing:** Grafana anonymous Admin access and Alertmanager's `"null"` receiver are enabled strictly for zero-config local demos. Production would require OAuth/OIDC, TLS Ingress, and Slack/PagerDuty alert receivers.
 - **Autoscaling & In-Cluster Telemetry:** Local `kind` uses fixed DTAP replica counts without `metrics-server`, while Prometheus/Grafana run in Docker Compose. Production Kubernetes would enable Horizontal Pod Autoscaling (HPA) and in-cluster pod scraping.
+
+## Resources
+
+- **Architecture Inspiration:** The candidate-reranking framing and Deep & Cross Network (DCN) modeling approach were inspired by Picnic's engineering blog post, [*The Bitter Lesson, Sweet Results: How We Rebuilt Picnic's Recipe Recommender*](https://jobs.picnic.app/en/blogs/the-bitter-lesson-sweet-results-how-we-rebuilt-picnics-recipe-recommender).
+- **Dataset:** [UCI Machine Learning Repository — Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii).

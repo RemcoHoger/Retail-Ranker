@@ -1,6 +1,11 @@
 .PHONY: test
 test:
-	coverage run -m pytest -v -p no:warnings . && coverage report
+	coverage run -m pytest -v -p no:warnings . && coverage report --fail-under=80
+
+.PHONY: lint
+lint:
+	ruff check configs/ src/retail_ranker/ infra/dagster/ scripts/ tests/
+	ruff format --check --line-length 120 configs/ src/retail_ranker/ infra/dagster/ scripts/ tests/
 
 .PHONY: format
 format:
